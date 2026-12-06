@@ -110,4 +110,72 @@ describe('POST /api/octra-agent/image-to-latex', () => {
       expect.anything()
     );
   });
+
+  it('sends the gpt-5.x request shape OpenAI accepts', async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: { id: 'user-1' } } });
+    fetchMock.mockResolvedValue(new Response('data: [DONE]\n\n', { status: 200 }));
+
+    await call();
+
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.model).toBe('gpt-5.4-nano');
+    expect(body.reasoning_effort).toBe('none');
+    expect(body.max_completion_tokens).toBe(2000);
+    expect(body.max_tokens).toBeUndefined();
+    expect(body.stream).toBe(true);
+  });
+
+  it('streams the reply text and reassembles SSE lines split across chunks', async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: { id: 'user-1' } } });
+    const sse = new TextEncoder().encode(
+      'data: {"choices":[{"delta":{"content":"E = "}}]}\n\ndata: {"choices":[{"delta":{"content":"mc^2"}}]}\n\ndata: [DONE]\n\n'
+    );
+    const upstream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(sse.slice(0, 30));
+        c.enqueue(sse.slice(30));
+        c.close();
+      },
+    });
+    fetchMock.mockResolvedValue(new Response(upstream, { status: 200 }));
+
+    const res = await call();
+
+    expect(await res.text()).toBe('E = mc^2');
+  });
+
+  it('rejects anything but an image data URL before spending credits', async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: { id: 'user-1' } } });
+    const { POST } = await import('@/app/api/octra-agent/image-to-latex/route');
+
+    for (const image of ['https://example.com/big.png', 42, undefined, 'data:text/plain;base64,QQ==']) {
+      const res = await POST(jsonRequest('/api/octra-agent/image-to-latex', { image, fileName: 'a.png' }));
+      expect(res.status).toBe(400);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('answers 503 without calling OpenAI when the API key is missing', async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: { id: 'user-1' } } });
+    vi.stubEnv('OPENAI_API_KEY', '');
+
+    const res = await call();
+
+    expect(res.status).toBe(503);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('maps OpenAI quota and server errors to 503 so the client can retry later', async () => {
+    mocks.getUser.mockResolvedValue({ data: { user: { id: 'user-1' } } });
+    fetchMock.mockResolvedValueOnce(new Response('<html>maintenance</html>', { status: 503 }));
+    expect((await call()).status).toBe(503);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { code: 'insufficient_quota' } }), { status: 429 })
+    );
+    expect((await call()).status).toBe(503);
+
+    fetchMock.mockResolvedValueOnce(new Response('bad request', { status: 400 }));
+    expect((await call()).status).toBe(500);
+  });
 });

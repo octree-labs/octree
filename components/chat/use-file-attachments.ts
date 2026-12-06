@@ -162,7 +162,7 @@ export function useFileAttachments() {
       if (attachment.content) {
         context += `\nFile: ${attachment.name} (${attachment.type})\nContent:\n\`\`\`\n${attachment.content}\n\`\`\`\n`;
       } 
-      // For images, extract content using GPT-4o-mini first
+      // For images, extract content with the OpenAI vision route first
       else if (attachment.preview && attachment.file.type.startsWith('image/')) {
         // Notify progress
         if (onProgress) {
@@ -171,7 +171,7 @@ export function useFileAttachments() {
         
         context += `\n[Image: ${attachment.name}]\n`;
         
-        // Extract content from image using GPT-4o-mini
+        // Extract content from image (see app/api/octra-agent/image-to-latex)
         const result = await convertImageToLatex(attachment.preview, attachment.name);
         
         if (result.success && result.latex) {

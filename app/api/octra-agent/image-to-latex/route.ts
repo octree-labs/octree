@@ -1,10 +1,24 @@
 import { NextRequest } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { createRateLimiter } from '@/lib/import/rate-limit';
+import { streamTextResponse } from '@/lib/openai-stream';
 
 // Every request is a paid OpenAI vision call: signed-in users only, capped
 // per user (one call per attached image in the chat).
 const imageLimiter = createRateLimiter({ limit: 20, windowMs: 60_000 });
+
+// gpt-4o-mini retires on 2027-01-14. gpt-5.4-nano is a reasoning model, so the
+// call sends max_completion_tokens and reasoning_effort 'none': plain
+// transcription, no hidden reasoning tokens on the bill.
+const MODEL = 'gpt-5.4-nano';
+const MAX_COMPLETION_TOKENS = 2000;
+
+// Data URLs only. A remote URL would make OpenAI fetch an arbitrary address as
+// a paid vision call on our key; the only client always sends a data URL.
+const IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]+;base64,/i;
+const MAX_IMAGE_CHARS = 6 * 1024 * 1024;
+
+const TRUNCATION_NOTICE = '\n[Image transcription cut off at the output limit]';
 
 export async function POST(request: NextRequest) {
   try {
@@ -24,21 +38,28 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const { image, fileName } = await request.json();
+    const body = (await request.json().catch(() => null)) as { image?: unknown; fileName?: unknown } | null;
+    const image = body?.image;
+    if (typeof image !== 'string' || !IMAGE_DATA_URL.test(image) || image.length > MAX_IMAGE_CHARS) {
+      return new Response('Image must be a base64 image data URL of at most 6 MB', { status: 400 });
+    }
+    const fileName = typeof body?.fileName === 'string' && body.fileName ? body.fileName : 'image';
 
-    if (!image) {
-      return new Response('Image is required', { status: 400 });
+    const apiKey = process.env.OPENAI_API_KEY;
+    if (!apiKey) {
+      console.error('image-to-latex: OPENAI_API_KEY is not set');
+      return new Response('Image analysis is not configured', { status: 503 });
     }
 
-    // Call OpenAI Vision API with GPT-4o-mini
     const response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${process.env.OPENAI_API_KEY || ''}`,
+        Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: 'gpt-4o-mini',
+        model: MODEL,
+        reasoning_effort: 'none',
         messages: [
           {
             role: 'user',
@@ -47,7 +68,7 @@ export async function POST(request: NextRequest) {
                 type: 'text',
                 text: `Describe everything you see in this image. If there are mathematical expressions, equations, or formulas, transcribe them clearly. If it's handwritten, convert to readable text. Be concise but accurate.
 
-Image: ${fileName || 'image'}`,
+Image: ${fileName}`,
               },
               {
                 type: 'image_url',
@@ -58,71 +79,22 @@ Image: ${fileName || 'image'}`,
             ],
           },
         ],
-        max_tokens: 2000,
+        max_completion_tokens: MAX_COMPLETION_TOKENS,
         stream: true,
       }),
     });
 
-    if (!response.ok) {
-      const errorData = await response.json();
-      console.error('OpenAI API error:', errorData);
-      
-      return new Response('Failed to process image', { status: 500 });
+    if (!response.ok || !response.body) {
+      const detail = (await response.text().catch(() => '')).slice(0, 500);
+      console.error('image-to-latex: OpenAI API error', response.status, detail);
+      // 429 (rate limit or exhausted credits) and 5xx are OpenAI's side: tell the client to retry later.
+      const status = response.status === 429 || response.status >= 500 ? 503 : 500;
+      return new Response('Failed to process image', { status });
     }
 
-    const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
-    const encoder = new TextEncoder();
-
-    const stream = new ReadableStream({
-      async start(controller) {
-        if (!reader) {
-          controller.close();
-          return;
-        }
-
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            const chunk = decoder.decode(value, { stream: true });
-            const lines = chunk.split('\n');
-
-            for (const line of lines) {
-              if (line.startsWith('data: ')) {
-                const data = line.slice(6);
-                if (data === '[DONE]') continue;
-
-                try {
-                  const parsed = JSON.parse(data);
-                  const content = parsed.choices[0]?.delta?.content;
-                  if (content) {
-                    controller.enqueue(encoder.encode(content));
-                  }
-                } catch (e) {
-                  // Skip invalid JSON
-                }
-              }
-            }
-          }
-        } catch (error) {
-          console.error('Stream error:', error);
-        } finally {
-          controller.close();
-        }
-      },
-    });
-
-    return new Response(stream, {
-      headers: {
-        'Content-Type': 'text/plain',
-        'Cache-Control': 'no-cache',
-      },
-    });
+    return streamTextResponse(response, { truncationNotice: TRUNCATION_NOTICE });
   } catch (error) {
     console.error('Image to LaTeX conversion error:', error);
     return new Response('Internal server error', { status: 500 });
   }
 }
-

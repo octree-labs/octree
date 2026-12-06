@@ -30,7 +30,9 @@ export async function POST(request: NextRequest) {
       return new Response('Image is required', { status: 400 });
     }
 
-    // Call OpenAI Vision API with GPT-4o-mini
+    // OpenAI vision call. gpt-4o-mini retires on 2027-01-14; gpt-5.4-nano is a reasoning
+    // model, so it takes max_completion_tokens and reasoning_effort 'none' (plain transcription,
+    // no hidden reasoning tokens on the bill).
     const response = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -38,7 +40,8 @@ export async function POST(request: NextRequest) {
         'Authorization': `Bearer ${process.env.OPENAI_API_KEY || ''}`,
       },
       body: JSON.stringify({
-        model: 'gpt-4o-mini',
+        model: 'gpt-5.4-nano',
+        reasoning_effort: 'none',
         messages: [
           {
             role: 'user',
@@ -58,7 +61,7 @@ Image: ${fileName || 'image'}`,
             ],
           },
         ],
-        max_tokens: 2000,
+        max_completion_tokens: 2000,
         stream: true,
       }),
     });

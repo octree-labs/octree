@@ -1,6 +1,6 @@
 /**
  * Image Content Extractor
- * Uses GPT-4o-mini to describe image content before sending to Claude
+ * Uses the OpenAI vision model behind /api/octra-agent/image-to-latex to describe image content before sending to Claude
  */
 
 export interface ImageToLatexResult {
@@ -10,7 +10,7 @@ export interface ImageToLatexResult {
 }
 
 /**
- * Extract content from an image using GPT-4o-mini vision
+ * Extract content from an image with the OpenAI vision route
  * @param imageDataUrl - Data URL of the image (data:image/png;base64,...)
  * @param fileName - Name of the file for context
  * @returns Text description of image content

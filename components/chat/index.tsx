@@ -199,7 +199,7 @@ export function Chat({
       setTextFromEditor(null);
     }
 
-    // Get attachment context (this extracts content from images using GPT-4o-mini)
+    // Get attachment context (this extracts content from images with the OpenAI vision route)
     const attachmentContext = await getAttachmentContext((message) => {
       setConversionStatus(message);
     });

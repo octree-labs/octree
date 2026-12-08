@@ -2,7 +2,7 @@
  * Regional (purchasing-power) pricing.
  *
  * Most sign-ups come from India, Brazil, Vietnam, North Africa, Latin
- * America and Southeast Asia, where $9.99/month in US dollars is a large
+ * America and Southeast Asia, where the US-dollar list price is a large
  * share of a student's budget; in the 28 days to 2026-11-15, 16 checkouts
  * were opened and 2 were paid. Visitors from those countries see, and are
  * charged, a lower USD price.
@@ -92,9 +92,9 @@ export type RegionalTier = Exclude<PriceTier, 'standard'>;
  * still saves about a third over twelve months.
  */
 export const REGIONAL_AMOUNT_CENTS: Record<RegionalPlan, Record<RegionalTier, number>> = {
-  monthly: { tier2: 599, tier3: 399 },
-  annual: { tier2: 4700, tier3: 3100 },
-  semester: { tier2: 1700, tier3: 1200 },
+  monthly: { tier2: 1797, tier3: 1197 },
+  annual: { tier2: 14100, tier3: 9300 },
+  semester: { tier2: 5100, tier3: 3600 },
   credits_100: { tier2: 300, tier3: 200 },
   generate_single: { tier2: 199, tier3: 99 },
   export_single: { tier2: 299, tier3: 199 },

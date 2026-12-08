@@ -106,15 +106,15 @@ describe('DocumentPreview checkout plan', () => {
   it('shows the real plan prices and never the retired weekly plan', async () => {
     await openDocumentPreviewUpgradeDialog();
 
-    expect(screen.getByText('$9.99')).toBeInTheDocument();
+    expect(screen.getByText('$29.97')).toBeInTheDocument();
     expect(screen.getByText(/per month/)).toBeInTheDocument();
-    expect(screen.getByText('$29')).toBeInTheDocument();
+    expect(screen.getByText('$87')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('radio', { name: /annual/i }));
 
-    expect(screen.getByText('$79')).toBeInTheDocument();
+    expect(screen.getByText('$237')).toBeInTheDocument();
     expect(screen.getByText(/per year/)).toBeInTheDocument();
-    expect(screen.getByText(/\$6\.58 a month, billed yearly/)).toBeInTheDocument();
+    expect(screen.getByText(/\$19\.75 a month, billed yearly/)).toBeInTheDocument();
     expect(screen.queryByText(/4\.99/)).not.toBeInTheDocument();
     expect(screen.queryByText(/per week/)).not.toBeInTheDocument();
   });
@@ -138,7 +138,7 @@ describe('DocumentPreview checkout plan', () => {
 
     const buttons = screen.getAllByRole('button').map((b) => b.textContent ?? '');
     const single = buttons.findIndex((t) => /generate this one — \$2\.99/i.test(t));
-    const pro = buttons.findIndex((t) => /go pro for \$9\.99\/mo/i.test(t));
+    const pro = buttons.findIndex((t) => /go pro for \$29\.97\/mo/i.test(t));
     const notNow = buttons.findIndex((t) => /not now/i.test(t));
     expect(single).toBeGreaterThanOrEqual(0);
     expect(single).toBeLessThan(pro);
@@ -160,7 +160,7 @@ describe('DocumentPreview checkout plan', () => {
     PaywallActions.open('generate', 'generate_quota', ['pro', 'single']);
     render(<PaywallDialog />);
 
-    fireEvent.click(screen.getByRole('button', { name: /go pro for \$9\.99\/mo/i }));
+    fireEvent.click(screen.getByRole('button', { name: /go pro for \$29\.97\/mo/i }));
     await waitFor(() => expect(mockedCreateCheckoutSession).toHaveBeenCalledTimes(1));
     expect(mockedCreateCheckoutSession.mock.calls[0][0]).toEqual({ plan: 'monthly', withTrial: false, source: 'paywall' });
     expect(screen.getByRole('button', { name: /loading/i })).toBeInTheDocument();

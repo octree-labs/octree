@@ -74,15 +74,17 @@ export const FREE_FIRST_EXPORT_ENABLED = true;
  * labels and prices in the UI; the Stripe prices themselves are provisioned
  * from lib/stripe-prices.ts (same amounts, keyed by `lookup_key`).
  *
- * The $4.99/week plan is retired for new purchases and has no entry here;
- * existing weekly subscribers keep their subscription.
+ * Pro list prices tripled on 2026-12-08 (monthly $9.99 -> $29.97, annual $79
+ * -> $237, semester $29 -> $87); subscribers from before that are moved to the
+ * new prices by scripts/price-change-migrate.ts after a 30-day notice. The
+ * $4.99/week plan is retired for new purchases and has no entry here.
  */
 export const PRO_PLANS = {
   monthly: {
     id: 'monthly',
     label: 'Monthly',
-    amount: 9.99,
-    price: '$9.99',
+    amount: 29.97,
+    price: '$29.97',
     interval: 'month',
     intervalLabel: 'per month',
     billingNote: 'Billed monthly. Cancel anytime.',
@@ -90,18 +92,18 @@ export const PRO_PLANS = {
   annual: {
     id: 'annual',
     label: 'Annual',
-    amount: 79,
-    price: '$79',
+    amount: 237,
+    price: '$237',
     interval: 'year',
     intervalLabel: 'per year',
     badge: 'Save 34%',
-    billingNote: 'Just $6.58 a month, billed yearly. Cancel anytime.',
+    billingNote: 'Just $19.75 a month, billed yearly. Cancel anytime.',
   },
   semester: {
     id: 'semester',
     label: 'Semester pass',
-    amount: 29,
-    price: '$29',
+    amount: 87,
+    price: '$87',
     interval: '4 months',
     intervalLabel: 'per 4 months',
     tagline: '4 months of Pro for the term',

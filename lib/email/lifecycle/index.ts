@@ -496,3 +496,52 @@ export function checkoutRecoveryOfferEmail(input: CheckoutRecoveryEmailInput): L
     unsubscribeUrl: input.unsubscribeUrl,
   });
 }
+
+export interface PriceChangeNoticeInput {
+  /** What the subscriber pays today, e.g. "$9.99". */
+  currentPrice: string;
+  /** What renewals cost from the effective date, e.g. "$29.97". */
+  newPrice: string;
+  /** "month", "year", "4 months". */
+  period: string;
+  /** The first day a renewal is billed at the new price, e.g. "January 7, 2027". */
+  effectiveDate: string;
+  billingUrl: string;
+}
+
+/**
+ * The advance notice of the 2026-12-08 Pro price increase, sent by
+ * scripts/price-change-notify.ts to subscribers from before it. An account
+ * notice about billing: it goes out regardless of the marketing opt-out and
+ * carries no unsubscribe link.
+ */
+export function priceChangeNoticeEmail(input: PriceChangeNoticeInput): LifecycleEmailContent {
+  const { currentPrice, newPrice, period, effectiveDate, billingUrl } = input;
+  const annualPerMonth = `$${(PRO_PLANS.annual.amount / 12).toFixed(2)}`;
+  return renderLifecycleEmail({
+    template: 'price_change_notice',
+    subject: 'A change to your Octree Pro price',
+    preheader: `From ${effectiveDate}, Octree Pro renews at ${newPrice} per ${period}. Nothing changes before then.`,
+    eyebrow: 'Billing',
+    headline: 'Your Octree Pro price is changing',
+    subheadline: `From ${effectiveDate}, renewals are ${newPrice} per ${period} instead of ${currentPrice}.`,
+    blocks: [
+      p('Hi, Basil here. I build Octree, and I want to tell you about a price change well before it reaches your card.'),
+      facts([
+        ['Current price', `${currentPrice} per ${period}`],
+        ['New price', `${newPrice} per ${period}`],
+        ['Applies from', `your first renewal on or after ${effectiveDate}`],
+      ]),
+      p(
+        `Nothing changes before then and you are not charged anything today. If the new price is not right for you, cancel any time before that renewal from Billing: you keep Pro until the end of the period you have already paid for.`
+      ),
+      p(
+        `If you would rather pay once a year, the annual plan is ${PRO_PLANS.annual.price} a year, about ${annualPerMonth} a month.`
+      ),
+      p('Questions? Reply to this email and it reaches me directly.'),
+    ],
+    cta: { label: 'Manage billing', href: billingUrl },
+    footerReason:
+      'You received this because you have an active Octree Pro subscription. It is a notice about your billing, not marketing, so it has no opt-out link.',
+  });
+}

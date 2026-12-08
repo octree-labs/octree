@@ -33,7 +33,7 @@ describe('/buy first-purchase auto offer', () => {
     render(<BuyPageClient plan={null} offer={null} autoOffer="welcome50" />);
 
     expect(screen.getByRole('status')).toHaveTextContent(BANNER);
-    expect(screen.getByText('$4.99')).toBeInTheDocument();
+    expect(screen.getByText('$14.98')).toBeInTheDocument();
     expect(track).toHaveBeenCalledWith('offer_banner_shown', { offer: 'welcome50', auto: true });
     expect(await checkoutArgs()).toEqual({ plan: 'monthly', source: 'buy', offer: 'welcome50' });
   });

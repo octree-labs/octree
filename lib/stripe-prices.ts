@@ -15,10 +15,13 @@ import {
  * pasted in from the dashboard, so test and live mode get the same catalogue
  * and a fresh Stripe account needs no manual setup.
  *
- * The one exception is the monthly plan: a $9.99/month price already exists
- * (`STRIPE_PRICE_IDS.proAnnual`, historically misnamed) and every live
- * subscriber is on it, so `octree_pro_monthly` resolves to that id and is
- * only created when the configured id is missing.
+ * A keyed price is reused only while its amount matches PRICE_DEFINITIONS.
+ * When a list price changes (the 2026-12-08 increase), the old price stays
+ * active for the subscribers still on it and a new price takes the key over
+ * (`transfer_lookup_key`), so the amount the app shows is always the amount
+ * Stripe charges. The monthly plan's first keyed price is created on the
+ * product of the pre-2026-12-08 $9.99 price (`STRIPE_PRICE_IDS.proAnnual`,
+ * historically misnamed), so reports and the portal keep one product.
  *
  * No Stripe client is imported here (`lib/stripe.ts` is `server-only`), so
  * scripts/ensure-stripe-prices.ts can reuse this with its own client.
@@ -51,19 +54,19 @@ interface PriceDefinition {
 export const PRICE_DEFINITIONS: Record<PriceLookupKey, PriceDefinition> = {
   octree_pro_monthly: {
     productName: 'Octree Pro (Monthly)',
-    unitAmount: 999,
+    unitAmount: 2997,
     currency: 'usd',
     recurring: { interval: 'month' },
   },
   octree_pro_annual: {
     productName: 'Octree Pro (Annual)',
-    unitAmount: 7900,
+    unitAmount: 23700,
     currency: 'usd',
     recurring: { interval: 'year' },
   },
   octree_semester_pass: {
     productName: 'Octree Semester Pass',
-    unitAmount: 2900,
+    unitAmount: 8700,
     currency: 'usd',
     recurring: { interval: 'month', interval_count: 4 },
   },
@@ -120,10 +123,11 @@ export function resetPriceCacheForTests(): void {
 }
 
 /**
- * The configured id for a key when the price predates lookup keys. Only the
- * monthly plan has one; it is the live price every subscriber is on.
+ * The pre-lookup-key price whose product a plan's first keyed price should
+ * join. Only the monthly plan has one: the $9.99/month price sold until
+ * 2026-12-08, which subscribers from before then are still on.
  */
-function preconfiguredPriceId(lookupKey: PriceLookupKey): string | null {
+function legacyPriceId(lookupKey: PriceLookupKey): string | null {
   if (lookupKey === PRICE_LOOKUP_KEYS.monthly) {
     const id = STRIPE_PRICE_IDS.proAnnual;
     return typeof id === 'string' && id.length > 0 ? id : null;
@@ -136,6 +140,10 @@ async function findActivePrice(client: PriceClient, lookupKey: string) {
   return data[0] ?? null;
 }
 
+function productIdOf(price: Pick<Stripe.Price, 'product'>): string {
+  return typeof price.product === 'string' ? price.product : price.product.id;
+}
+
 function isAlreadyExistsError(error: unknown): boolean {
   const err = error as { code?: string; type?: string; message?: string } | null;
   if (!err) return false;
@@ -145,32 +153,37 @@ function isAlreadyExistsError(error: unknown): boolean {
   return typeof err.message === 'string' && /lookup_key/i.test(err.message) && /exist|in use/i.test(err.message);
 }
 
+/**
+ * The list price for a key: the active keyed price when it is at the defined
+ * amount, otherwise a new price at that amount, which takes the key over. The
+ * new price joins the product of the price it supersedes (or, for the first
+ * monthly keyed price, of the legacy monthly price), and a brand-new product
+ * is only made when there is nothing to join.
+ */
 async function resolvePrice(client: PriceClient, lookupKey: PriceLookupKey): Promise<string> {
-  const configured = preconfiguredPriceId(lookupKey);
-  if (configured) return configured;
-
-  const existing = await findActivePrice(client, lookupKey);
-  if (existing) return existing.id;
-
-  // Every live subscriber is on the pre-existing monthly price; a second
-  // $9.99/month price would split them. Creation is only ever for the plans
-  // introduced with lookup keys.
-  if (lookupKey === PRICE_LOOKUP_KEYS.monthly) {
-    throw new Error(
-      `No Stripe price configured for ${lookupKey}: set STRIPE_PRICE_IDS.proAnnual in lib/stripe-config.ts ` +
-        'or give the existing monthly price this lookup_key in the dashboard. It is never created here.'
-    );
-  }
-
   const def = PRICE_DEFINITIONS[lookupKey];
+  const existing = await findActivePrice(client, lookupKey);
+  if (existing && existing.unit_amount === def.unitAmount) return existing.id;
+
   const metadata = { [PRICE_METADATA_KEY]: lookupKey };
+  let product: { product: string } | { product_data: Stripe.PriceCreateParams.ProductData } | null =
+    existing?.product ? { product: productIdOf(existing) } : null;
+  const legacy = legacyPriceId(lookupKey);
+  if (!product && legacy) {
+    try {
+      product = { product: productIdOf(await client.prices.retrieve(legacy)) };
+    } catch {
+      product = null; // the configured id is for the other Stripe mode, or gone: make a product
+    }
+  }
   return createKeyedPrice(client, {
     key: lookupKey,
     unitAmount: def.unitAmount,
     def,
     metadata,
-    product: { product_data: { name: def.productName, metadata } },
-    idempotencyKey: `octree-price-${lookupKey}-v1`,
+    product: product ?? { product_data: { name: def.productName, metadata } },
+    idempotencyKey: `octree-price-${lookupKey}-${def.unitAmount}-v1`,
+    requireAmount: true,
   });
 }
 
@@ -190,7 +203,7 @@ async function createKeyedPrice(
     metadata: Record<string, string>;
     product: { product: string } | { product_data: Stripe.PriceCreateParams.ProductData };
     idempotencyKey: string;
-    /** Regional prices: a raced price only counts if it is at `unitAmount`. */
+    /** A raced price only counts if it is at `unitAmount` (a superseded price under the key does not). */
     requireAmount?: boolean;
   }
 ): Promise<string> {
@@ -252,7 +265,7 @@ async function resolveRegionalPrice(
   if (existing && existing.unit_amount === unitAmount) return existing.id;
 
   const listPrice = await client.prices.retrieve(await getOrCreatePrice(lookupKey, client));
-  const productId = typeof listPrice.product === 'string' ? listPrice.product : listPrice.product.id;
+  const productId = productIdOf(listPrice);
   return createKeyedPrice(client, {
     key,
     unitAmount,

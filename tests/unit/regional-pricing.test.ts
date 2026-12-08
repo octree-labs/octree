@@ -126,9 +126,9 @@ describe('pricingCatalog', () => {
 
   it('shows the regional amounts in every string that has a price', () => {
     const c = pricingCatalog('tier3');
-    expect(c.proPlans.monthly).toMatchObject({ amount: 3.99, price: '$3.99' });
-    expect(c.proPlans.annual).toMatchObject({ amount: 31, price: '$31' });
-    expect(c.proPlans.annual.billingNote).toBe('Just $2.58 a month, billed yearly. Cancel anytime.');
+    expect(c.proPlans.monthly).toMatchObject({ amount: 11.97, price: '$11.97' });
+    expect(c.proPlans.annual).toMatchObject({ amount: 93, price: '$93' });
+    expect(c.proPlans.annual.billingNote).toBe('Just $7.75 a month, billed yearly. Cancel anytime.');
     expect(c.creditPack.label).toBe('100 AI edits for $2');
     expect(c.exportSingle.price).toBe('$1.99');
     expect(c.generateSingle.price).toBe('$0.99');
@@ -136,8 +136,8 @@ describe('pricingCatalog', () => {
 
   it('feeds the first-purchase offer copy', () => {
     const copy = firstPurchaseOfferCopy('welcome50', pricingCatalog('tier2').proPlans.monthly);
-    expect(copy.priceLine).toBe('$2.99 first month, then $5.99/mo');
-    expect(firstPurchaseOfferCopy('welcome50').priceLine).toBe('$4.99 first month, then $9.99/mo');
+    expect(copy.priceLine).toBe('$8.98 first month, then $17.97/mo');
+    expect(firstPurchaseOfferCopy('welcome50').priceLine).toBe('$14.98 first month, then $29.97/mo');
   });
 });
 
@@ -158,19 +158,22 @@ describe('getOrCreatePrice with a regional tier', () => {
 
     expect(id).toBe('price_octree_pro_monthly__tier3');
     expect(list).toHaveBeenCalledWith({ lookup_keys: ['octree_pro_monthly__tier3'], active: true, limit: 1 });
+    // No keyed list price yet: it is created first, on the legacy $9.99 price's product, and the
+    // regional price then joins the list price's product.
     expect(retrieve).toHaveBeenCalledWith(STRIPE_PRICE_IDS.proAnnual);
-    const [params, options] = create.mock.calls[0];
+    expect(create.mock.calls[0][0]).toMatchObject({ lookup_key: 'octree_pro_monthly', unit_amount: 2997 });
+    const [params, options] = create.mock.calls.at(-1)!;
     expect(params).toMatchObject({
       currency: 'usd',
-      unit_amount: 399,
+      unit_amount: 1197,
       recurring: { interval: 'month' },
       lookup_key: 'octree_pro_monthly__tier3',
       transfer_lookup_key: true,
-      product: `prod_of_${STRIPE_PRICE_IDS.proAnnual}`,
+      product: 'prod_of_price_octree_pro_monthly',
       metadata: { octree_plan: 'octree_pro_monthly', octree_price_tier: 'tier3' },
     });
     expect(params).not.toHaveProperty('product_data');
-    expect(options).toEqual({ idempotencyKey: 'octree-price-octree_pro_monthly__tier3-399-v1' });
+    expect(options).toEqual({ idempotencyKey: 'octree-price-octree_pro_monthly__tier3-1197-v1' });
   });
 
   it('reuses an existing regional price at the right amount and caches per tier', async () => {

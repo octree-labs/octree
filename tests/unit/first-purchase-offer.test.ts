@@ -99,7 +99,7 @@ describe('firstPurchaseOfferFor: eligibility matrix', () => {
 describe('firstPurchaseOfferCopy', () => {
   it('derives the copy from PRO_PLANS.monthly and the offer', () => {
     expect(firstPurchaseOfferCopy('welcome50')).toEqual({
-      priceLine: '$4.99 first month, then $9.99/mo',
+      priceLine: '$14.98 first month, then $29.97/mo',
       note: '50% off your first month, applied at checkout',
       button: 'Go Pro with 50% off',
     });

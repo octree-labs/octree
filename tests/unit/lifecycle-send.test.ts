@@ -209,7 +209,7 @@ describe('lifecycle templates', () => {
   it('limit_hit and winback deep-link to the paywall', () => {
     expect(renderLifecycleTemplate('limit_hit', input).html).toContain('https://app.example.com/?upgrade=1');
     expect(renderLifecycleTemplate('winback', input).html).toContain('https://app.example.com/?upgrade=1');
-    expect(renderLifecycleTemplate('limit_hit', input).text).toContain('$9.99/month');
+    expect(renderLifecycleTemplate('limit_hit', input).text).toContain('$29.97/month');
     expect(renderLifecycleTemplate('limit_hit', input).text).toContain('500 AI edits');
   });
 

@@ -200,24 +200,24 @@ describe('offer_v2 copy uses the real constants', () => {
 
 describe('offer_v2 plan cards at every price tier', () => {
   it('annual shows its monthly equivalent computed from the tier price', () => {
-    expect(perMonthFromAnnual(79)).toBe('$6.58');
+    expect(perMonthFromAnnual(237)).toBe('$19.75');
     const standard = offerPlanCopy(pricingCatalog('standard'));
-    expect(standard.annual.price).toBe('$6.58/mo');
-    expect(standard.annual.detail).toBe('billed $79/yr. Cancel anytime.');
+    expect(standard.annual.price).toBe('$19.75/mo');
+    expect(standard.annual.detail).toBe('billed $237/yr. Cancel anytime.');
     const tier2 = offerPlanCopy(pricingCatalog('tier2'));
-    expect(tier2.annual.price).toBe('$3.92/mo');
-    expect(tier2.annual.detail).toContain('$47/yr');
+    expect(tier2.annual.price).toBe('$11.75/mo');
+    expect(tier2.annual.detail).toContain('$141/yr');
     const tier3 = offerPlanCopy(pricingCatalog('tier3'));
-    expect(tier3.annual.price).toBe('$2.58/mo');
-    expect(tier3.monthly.price).toBe('$3.99/mo');
-    expect(tier3.semester.price).toBe('$12');
+    expect(tier3.annual.price).toBe('$7.75/mo');
+    expect(tier3.monthly.price).toBe('$11.97/mo');
+    expect(tier3.semester.price).toBe('$36');
     expect(tier3.deadline_pass.price).toBe('$1.99 once');
     expect(tier3.deadline_pass.detail).toContain('7 days of Pro');
   });
 
   it('the monthly card carries the first-month price while the sign-up offer runs', () => {
     const copy = offerPlanCopy(pricingCatalog('standard'), { price: '$5.00', percentOff: 50 });
-    expect(copy.monthly).toMatchObject({ price: '$5.00 first month', detail: 'then $9.99/mo. Cancel anytime.', badge: '50% off' });
+    expect(copy.monthly).toMatchObject({ price: '$5.00 first month', detail: 'then $29.97/mo. Cancel anytime.', badge: '50% off' });
   });
 });
 

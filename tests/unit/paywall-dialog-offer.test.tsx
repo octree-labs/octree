@@ -82,7 +82,7 @@ describe('PaywallDialog with the first-purchase offer', () => {
     render(<PaywallDialog />);
 
     // The crossed-out price and the button carry the offer; no separate note.
-    expect(screen.getByText('$4.99')).toBeInTheDocument();
+    expect(screen.getByText('$14.98')).toBeInTheDocument();
     expect(screen.queryByText(/applied at checkout/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Go Pro with 50% off' }));
 
@@ -126,7 +126,7 @@ describe('PaywallDialog with the first-purchase offer', () => {
     PaywallActions.open('generate', 'generate_quota', ['pro', 'single']);
     render(<PaywallDialog />);
 
-    expect(screen.getByText('$4.99 first month, then $9.99/mo')).toBeInTheDocument();
+    expect(screen.getByText('$14.98 first month, then $29.97/mo')).toBeInTheDocument();
     // The two-card layout keeps it short: the price line and the button carry the offer.
     expect(screen.queryByText(/applied at checkout/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Generate this one — $2.99' })).toBeInTheDocument();
@@ -203,7 +203,7 @@ describe('PaywallDialog export with the one-off "Export this document" offer', (
     expect(screen.getByText('$4.99 once')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Unlock export' })).toBeInTheDocument();
     expect(screen.getByText('Octree Pro')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Go Pro for $9.99/mo' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Go Pro for $29.97/mo' })).toBeInTheDocument();
     // Not the plan picker layout.
     expect(screen.queryByRole('radio')).not.toBeInTheDocument();
     expect(stableIds(document.body.innerHTML)).toMatchSnapshot();
@@ -215,7 +215,7 @@ describe('PaywallDialog export with the one-off "Export this document" offer', (
 
     expect(screen.getByText("You've used your free export")).toBeInTheDocument();
     expect(screen.getByText(/Your first export was on us/)).toBeInTheDocument();
-    const pro = screen.getByRole('button', { name: 'Go Pro for $9.99/mo' });
+    const pro = screen.getByRole('button', { name: 'Go Pro for $29.97/mo' });
     const single = screen.getByRole('button', { name: 'Unlock export' });
     // Pro's card comes first in the document.
     expect(pro.compareDocumentPosition(single) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -257,7 +257,7 @@ describe('PaywallDialog export with the one-off "Export this document" offer', (
     openExportSingle();
     render(<PaywallDialog />);
 
-    expect(screen.getByText('$4.99 first month, then $9.99/mo')).toBeInTheDocument();
+    expect(screen.getByText('$14.98 first month, then $29.97/mo')).toBeInTheDocument();
     expect(screen.queryByText(/applied at checkout/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Unlock export' })).toBeInTheDocument();
 

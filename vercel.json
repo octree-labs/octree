@@ -16,6 +16,10 @@
     {
       "path": "/api/cron/api-artifacts",
       "schedule": "17 * * * *"
+    },
+    {
+      "path": "/api/cron/price-change-migrate",
+      "schedule": "15 15 * * *"
     }
   ],
   "experimentalServices": {

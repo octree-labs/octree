@@ -24,8 +24,8 @@
  * NEXT_PUBLIC_APP_URL (billing link). Output masks email addresses and prints
  * only the last six characters of subscription ids.
  */
+import './load-env';
 import { parseArgs } from 'util';
-import { loadEnvConfig } from '@next/env';
 import Stripe from 'stripe';
 
 import { priceChangeNoticeEmail, type LifecycleEmailContent } from '@/lib/email/lifecycle';
@@ -40,7 +40,6 @@ import {
   type PriceChangeAction,
 } from '@/lib/subscription/price-migration';
 
-loadEnvConfig(process.cwd());
 
 function requireEnv(name: string): string {
   const value = process.env[name];

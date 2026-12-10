@@ -111,9 +111,19 @@ function commonDecision(subscription: SubscriptionLike): PriceChangeDecision | {
   const target = priceChangeTarget(price);
   if (subscription.status !== 'active') return { action: 'skip', reason: `status ${subscription.status}`, target };
   if (subscription.cancel_at_period_end) return { action: 'skip', reason: 'cancels at period end', target };
-  if (!target) return { action: 'skip', reason: 'not an Octree Pro plan', target: null };
   if (subscription.metadata?.[PRICE_MIGRATED_KEY]) {
     return { action: 'skip', reason: `already moved on ${subscription.metadata[PRICE_MIGRATED_KEY]}`, target };
+  }
+  if (!target) {
+    // The six pre-lookup-key subscriptions are recognised only by the id in
+    // lib/stripe-config.ts (their price lost its lookup key to the new price
+    // and carries no metadata). A notified subscriber the rules cannot place
+    // any more must reach the owner, not vanish into the skip count.
+    const notifiedOn = subscription.metadata?.[PRICE_NOTICE_SENT_KEY];
+    if (notifiedOn) {
+      return { action: 'needs-owner', reason: `notified on ${notifiedOn} but the price is not recognised as a Pro plan`, target: null };
+    }
+    return { action: 'skip', reason: 'not an Octree Pro plan', target: null };
   }
   if (items.length !== 1) return { action: 'needs-owner', reason: `${items.length} items`, target };
   const currency = (price?.currency ?? subscription.currency ?? 'usd').toLowerCase();

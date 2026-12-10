@@ -71,6 +71,17 @@ describe('migrateDecision', () => {
     expect(migrateDecision(notified('2026-12-08'), new Date('2027-02-01T00:00:00Z')).action).toBe('migrate');
   });
 
+  it('hands a notified subscription whose price is no longer recognised to the owner instead of skipping it', () => {
+    const unknownPrice = { id: 'price_unknown', unit_amount: 999, currency: 'usd' };
+    const notified = { id: 'sub_x', status: 'active', cancel_at_period_end: false, metadata: { [PRICE_NOTICE_SENT_KEY]: '2026-12-08' }, items: { data: [{ id: 'si_x', price: unknownPrice }] } } as any;
+    expect(migrateDecision(notified, new Date('2027-02-01'))).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('notified on 2026-12-08') });
+    expect(noticeDecision(notified)).toMatchObject({ action: 'needs-owner' });
+    const unnotified = { ...notified, metadata: {} };
+    expect(migrateDecision(unnotified, new Date('2027-02-01'))).toMatchObject({ action: 'skip', reason: 'not an Octree Pro plan' });
+    const moved = { ...notified, metadata: { ...notified.metadata, [PRICE_MIGRATED_KEY]: '2027-01-07' } };
+    expect(migrateDecision(moved, new Date('2027-02-01'))).toMatchObject({ action: 'skip', reason: 'already moved on 2027-01-07' });
+  });
+
   it('never moves a subscription that was not notified', () => {
     expect(migrateDecision(sub(legacyMonthly), new Date('2027-03-01'))).toMatchObject({ action: 'needs-owner' });
     expect(migrateDecision(notified('not a date'), new Date('2027-03-01')).action).toBe('needs-owner');

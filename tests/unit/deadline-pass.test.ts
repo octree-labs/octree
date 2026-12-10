@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll, afterAll } from 'vitest';
 import type Stripe from 'stripe';
 
 import { DEADLINE_PASS_PRICE, PRO_MONTHLY_EDIT_LIMIT, PRO_PASS_DAYS } from '@/data/constants';
@@ -40,6 +40,11 @@ vi.mock('@/lib/reddit-capi', () => ({
 const NOW = new Date('2026-11-26T12:00:00Z');
 const FUTURE = '2026-11-30T12:00:00Z';
 const PAST = '2026-11-20T12:00:00Z';
+
+// toFeatureUsage and shouldRedirectToOnboarding read the clock themselves, so
+// the clock is pinned to NOW; FUTURE and PAST are fixed dates around it.
+beforeAll(() => vi.useFakeTimers({ toFake: ['Date'], now: NOW }));
+afterAll(() => vi.useRealTimers());
 
 describe('Deadline Pass price', () => {
   it('is $4.99 for 7 days at the list price, matching the Stripe definition', () => {

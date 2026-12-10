@@ -29,6 +29,7 @@
  * Environment (from .env.local like the app): STRIPE_SECRET_KEY. Output
  * prints only the last six characters of subscription ids.
  */
+// First on purpose: lib/stripe-config.ts picks live or test ids when it loads (scripts/load-env.ts).
 import './load-env';
 import { parseArgs } from 'util';
 import Stripe from 'stripe';

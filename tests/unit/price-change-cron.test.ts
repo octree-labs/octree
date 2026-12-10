@@ -62,6 +62,16 @@ describe('GET /api/cron/price-change-migrate', () => {
     expect(routeMocks.ops).toHaveBeenCalled();
   });
 
+  it('a report email that fails to send does not turn finished moves into a failed run', async () => {
+    const { GET } = await import('@/app/api/cron/price-change-migrate/route');
+    routeMocks.run.mockResolvedValue(report({ moved: 7 }));
+    routeMocks.ops.mockRejectedValueOnce(new Error('resend down'));
+    const res = await GET(new Request('https://x/api/cron/price-change-migrate', auth));
+    expect(res.status).toBe(200);
+    expect((await res.json()).email).toEqual({ sent: false, reason: 'resend down' });
+    expect(routeMocks.ops).toHaveBeenCalledTimes(1);
+  });
+
   it('emails the owner and answers 500 when the pass itself throws', async () => {
     const { GET } = await import('@/app/api/cron/price-change-migrate/route');
     routeMocks.run.mockRejectedValue(new Error('Stripe <down>'));

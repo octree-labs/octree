@@ -1,4 +1,5 @@
 import { DEADLINE_PASS_PRICE, PRO_MONTHLY_EDIT_LIMIT, PRO_PLANS } from '@/data/constants';
+import { formatUsd } from '@/lib/regional-pricing';
 import { WARM_LEAD_OFFER, warmLeadOfferUrl } from '@/lib/checkout-offers';
 import {
   cards,
@@ -507,6 +508,12 @@ export interface PriceChangeNoticeInput {
   /** The first day a renewal is billed at the new price, e.g. "January 7, 2027". */
   effectiveDate: string;
   billingUrl: string;
+  /**
+   * The annual plan to suggest, at the subscriber's own price tier
+   * (lib/regional-pricing.ts), in cents. Omitted for subscribers who already
+   * pay yearly or per semester: the line is only for monthly payers.
+   */
+  annualAmountCents?: number | null;
 }
 
 /**
@@ -516,8 +523,13 @@ export interface PriceChangeNoticeInput {
  * carries no unsubscribe link.
  */
 export function priceChangeNoticeEmail(input: PriceChangeNoticeInput): LifecycleEmailContent {
-  const { currentPrice, newPrice, period, effectiveDate, billingUrl } = input;
-  const annualPerMonth = `$${(PRO_PLANS.annual.amount / 12).toFixed(2)}`;
+  const { currentPrice, newPrice, period, effectiveDate, billingUrl, annualAmountCents } = input;
+  const annualLine =
+    typeof annualAmountCents === 'number' && annualAmountCents > 0
+      ? p(
+          `If you would rather pay once a year, the annual plan is ${formatUsd(annualAmountCents)} a year, about $${(annualAmountCents / 1200).toFixed(2)} a month.`
+        )
+      : null;
   return renderLifecycleEmail({
     template: 'price_change_notice',
     subject: 'A change to your Octree Pro price',
@@ -535,9 +547,7 @@ export function priceChangeNoticeEmail(input: PriceChangeNoticeInput): Lifecycle
       p(
         `Nothing changes before then and you are not charged anything today. If the new price is not right for you, cancel any time before that renewal from Billing: you keep Pro until the end of the period you have already paid for.`
       ),
-      p(
-        `If you would rather pay once a year, the annual plan is ${PRO_PLANS.annual.price} a year, about ${annualPerMonth} a month.`
-      ),
+      ...(annualLine ? [annualLine] : []),
       p('Questions? Reply to this email and it reaches me directly.'),
     ],
     cta: { label: 'Manage billing', href: billingUrl },

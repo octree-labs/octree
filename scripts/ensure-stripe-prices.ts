@@ -7,9 +7,11 @@
  *
  *   STRIPE_SECRET_KEY=sk_live_... npx tsx scripts/ensure-stripe-prices.ts
  *
- * Idempotent: an existing active price with the same `lookup_key` is reused.
- * The monthly plan resolves to the pre-existing price id from
- * lib/stripe-config.ts for the key's mode and is never recreated.
+ * Idempotent while the amounts stand: an active price under a `lookup_key`
+ * is reused when it is at the amount in PRICE_DEFINITIONS. After a list
+ * price change it WRITES: a new price at the new amount is created on the
+ * same product and takes the lookup key over from the old one (which stays
+ * active for the subscribers on it). Not a read-only check.
  */
 import Stripe from 'stripe';
 

@@ -34,9 +34,13 @@ export async function GET(request: Request) {
 
     let email: Awaited<ReturnType<typeof sendOpsEmail>> | { sent: false; reason: string } = { sent: false, reason: 'nothing to report' };
     if (!dry && (report.moved > 0 || report.failed > 0 || report.counts['needs-owner'] > 0)) {
+      // The moves are done by now; a report that fails to send is not a failed migration.
       email = await sendOpsEmail({
         subject: `Octree price change: ${report.moved} moved, ${report.failed} failed (${report.date})`,
         html: `<p>${summary}</p><pre style="font:12px/1.4 ui-monospace,monospace">${escapeHtml(migrationTable(report))}</pre>`,
+      }).catch((emailError) => {
+        console.error('[price-change] report email not sent:', emailError);
+        return { sent: false as const, reason: emailError instanceof Error ? emailError.message : String(emailError) };
       });
     }
     return NextResponse.json({

@@ -42,6 +42,11 @@ import {
 export const PRICE_NOTICE_SENT_KEY = 'octree_price_notice_sent_at';
 /** ISO date the item was moved to the new price. */
 export const PRICE_MIGRATED_KEY = 'octree_price_migrated_at';
+/**
+ * Set by hand on a subscription the owner has dealt with (or decided to
+ * leave): a `needs-owner` row stops being reported. Any value counts.
+ */
+export const PRICE_CHANGE_ACK_KEY = 'octree_price_change_ack';
 /** Days between the notice and the first renewal at the new price. */
 export const PRICE_NOTICE_DAYS = 30;
 
@@ -58,6 +63,13 @@ export interface PriceChangeTarget {
   plan: RegionalPlan;
   /** The current list amount for that plan and tier, in US cents. */
   newAmountCents: number;
+}
+
+/** The current list amount of a Pro plan at a price tier, in US cents. */
+export function listAmountCents(plan: RegionalPlan, tier: PriceTier): number {
+  const lookupKey = (Object.keys(PLAN_BY_LOOKUP_KEY) as PriceLookupKey[]).find((k) => PLAN_BY_LOOKUP_KEY[k] === plan);
+  if (!lookupKey) throw new Error(`${plan} is not a Pro plan`);
+  return tier === 'standard' ? PRICE_DEFINITIONS[lookupKey].unitAmount : regionalAmountCents(plan, tier);
 }
 
 export type PriceLike = Pick<Stripe.Price, 'id'> &
@@ -92,9 +104,7 @@ export function priceChangeTarget(price: PriceLike | null | undefined): PriceCha
   if (!lookupKey) return null;
   const plan = PLAN_BY_LOOKUP_KEY[lookupKey];
   if (!plan) return null;
-  const newAmountCents =
-    tier === 'standard' ? PRICE_DEFINITIONS[lookupKey].unitAmount : regionalAmountCents(plan, tier);
-  return { lookupKey, tier, plan, newAmountCents };
+  return { lookupKey, tier, plan, newAmountCents: listAmountCents(plan, tier) };
 }
 
 export type PriceChangeAction = 'notify' | 'migrate' | 'skip' | 'needs-owner';
@@ -109,11 +119,17 @@ function commonDecision(subscription: SubscriptionLike): PriceChangeDecision | {
   const items = subscription.items.data;
   const price = items[0]?.price;
   const target = priceChangeTarget(price);
-  if (subscription.status !== 'active') return { action: 'skip', reason: `status ${subscription.status}`, target };
+  const ack = subscription.metadata?.[PRICE_CHANGE_ACK_KEY];
+  if (ack) return { action: 'skip', reason: `acknowledged by owner (${ack})`, target };
+  if (subscription.status !== 'active' && subscription.status !== 'trialing') {
+    return { action: 'skip', reason: `status ${subscription.status}`, target };
+  }
   if (subscription.cancel_at_period_end) return { action: 'skip', reason: 'cancels at period end', target };
   if (subscription.metadata?.[PRICE_MIGRATED_KEY]) {
     return { action: 'skip', reason: `already moved on ${subscription.metadata[PRICE_MIGRATED_KEY]}`, target };
   }
+  // Before the price is judged: a second item means the first may not be the Pro plan.
+  if (items.length !== 1) return { action: 'needs-owner', reason: `${items.length} items`, target };
   if (!target) {
     // The six pre-lookup-key subscriptions are recognised only by the id in
     // lib/stripe-config.ts (their price lost its lookup key to the new price
@@ -125,10 +141,12 @@ function commonDecision(subscription: SubscriptionLike): PriceChangeDecision | {
     }
     return { action: 'skip', reason: 'not an Octree Pro plan', target: null };
   }
-  if (items.length !== 1) return { action: 'needs-owner', reason: `${items.length} items`, target };
   const currency = (price?.currency ?? subscription.currency ?? 'usd').toLowerCase();
   if (currency !== 'usd') return { action: 'needs-owner', reason: `${currency} subscription, list prices are usd`, target };
-  if (typeof price?.unit_amount === 'number' && price.unit_amount >= target.newAmountCents) {
+  if (typeof price?.unit_amount !== 'number') {
+    return { action: 'needs-owner', reason: 'price has no unit_amount (tiered or custom)', target };
+  }
+  if (price.unit_amount >= target.newAmountCents) {
     return { action: 'skip', reason: 'already at or above the new price', target };
   }
   return { target };
@@ -158,6 +176,8 @@ export function migrateDecision(
 ): PriceChangeDecision {
   const common = commonDecision(subscription);
   if ('action' in common) return common;
+  // A trial is notified (above) but moved only once it is paying.
+  if (subscription.status !== 'active') return { action: 'skip', reason: `status ${subscription.status}`, target: common.target };
   const sentAt = subscription.metadata?.[PRICE_NOTICE_SENT_KEY];
   const sentMs = sentAt ? Date.parse(sentAt) : NaN;
   if (!Number.isFinite(sentMs)) {

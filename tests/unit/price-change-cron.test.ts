@@ -62,6 +62,24 @@ describe('GET /api/cron/price-change-migrate', () => {
     expect(routeMocks.ops).toHaveBeenCalled();
   });
 
+  it('a report email that fails to send does not turn finished moves into a failed run', async () => {
+    const { GET } = await import('@/app/api/cron/price-change-migrate/route');
+    routeMocks.run.mockResolvedValue(report({ moved: 7 }));
+    routeMocks.ops.mockRejectedValueOnce(new Error('resend down'));
+    const res = await GET(new Request('https://x/api/cron/price-change-migrate', auth));
+    expect(res.status).toBe(200);
+    expect((await res.json()).email).toEqual({ sent: false, reason: 'resend down' });
+    expect(routeMocks.ops).toHaveBeenCalledTimes(1);
+  });
+
+  it('emails the owner and answers 500 when the pass itself throws', async () => {
+    const { GET } = await import('@/app/api/cron/price-change-migrate/route');
+    routeMocks.run.mockRejectedValue(new Error('Stripe <down>'));
+    const res = await GET(new Request('https://x/api/cron/price-change-migrate', auth));
+    expect(res.status).toBe(500);
+    expect(routeMocks.ops).toHaveBeenCalledWith(expect.objectContaining({ subject: expect.stringContaining('failed'), html: expect.stringContaining('Stripe &#60;down&#62;') }));
+  });
+
   it('is scheduled daily in vercel.json', () => {
     const config = JSON.parse(readFileSync(join(__dirname, '../../vercel.json'), 'utf8'));
     expect(config.crons).toContainEqual({ path: '/api/cron/price-change-migrate', schedule: expect.stringMatching(/^\d+ \d+ \* \* \*$/) });

@@ -203,7 +203,7 @@ export function resolveCheckoutAttribution(body: unknown): CheckoutAttribution {
  * Maps a request body to a plan.
  *
  * `plan` wins when present. Without it the legacy `{ annual }` flag applies:
- * `annual: true` always meant the $9.99/month price and still does. A body
+ * `annual: true` has always meant the monthly plan and still does. A body
  * with neither (older callers sent an empty POST) defaults to monthly rather
  * than to the retired weekly plan. Explicit `annual: false` or
  * `plan: 'weekly'` is a request for the weekly plan and is refused.

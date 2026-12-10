@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { STRIPE_PRICE_IDS } from '@/lib/stripe-config';
 import { PRICE_MIGRATED_KEY, PRICE_NOTICE_SENT_KEY } from '@/lib/subscription/price-migration';
-import { migrationTable, runPriceMigration, type MigrationStripe } from '@/lib/subscription/price-migration-run';
+import { migrationTable, redactStripeIds, runPriceMigration, type MigrationStripe } from '@/lib/subscription/price-migration-run';
 
 const legacyMonthly = { id: STRIPE_PRICE_IDS.proAnnual, unit_amount: 999, currency: 'usd', recurring: { interval: 'month', interval_count: 1 } };
 
@@ -17,7 +17,7 @@ function fakeStripe(subs: any[]) {
   const update = vi.fn(async () => ({}));
   const stripe = {
     subscriptions: {
-      list: () => ({ async *[Symbol.asyncIterator]() { for (const s of subs) yield s; } }),
+      list: (params: { status?: string }) => ({ async *[Symbol.asyncIterator]() { for (const s of subs) if (!params.status || s.status === params.status) yield s; } }),
       update,
     },
     prices: { list: vi.fn(), create: vi.fn(), retrieve: vi.fn() },
@@ -68,13 +68,15 @@ describe('runPriceMigration', () => {
 
   it('counts a Stripe failure without stopping the others, and the table shows ids by suffix only', async () => {
     const { stripe, update } = fakeStripe([notified(), sub('sub_1BBBBBBBBBBBBBb', { [PRICE_NOTICE_SENT_KEY]: '2026-12-08' })]);
-    update.mockRejectedValueOnce(new Error('card_declined')).mockResolvedValueOnce({});
+    update.mockRejectedValueOnce(new Error('card_declined: No such subscription: sub_1AAAAAAAAAAAAAa')).mockResolvedValueOnce({});
     const report = await runPriceMigration({ stripe, apply: true, now: new Date('2027-02-01'), priceFor });
     expect(report.moved).toBe(1);
     expect(report.failed).toBe(1);
     const table = migrationTable(report);
     expect(table).toContain('failed: card_declined');
     expect(table).not.toContain('sub_1AAAAAAAAAAAAAa');
+    expect(table).toContain('sub_…AAAAAa');
+    expect(redactStripeIds('No such subscription_item: si_1QxYzAbCdEf; price price_1Uk2 ok')).toBe('No such subscription_item: si_…AbCdEf; price price_1Uk2 ok');
     expect(table).toContain('sub_1BBBBBBBBBBBBBb'.slice(-6));
   });
 });

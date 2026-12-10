@@ -66,8 +66,11 @@ export interface RunPriceMigrationOptions {
 
 async function listActiveSubscriptions(stripe: MigrationStripe): Promise<Stripe.Subscription[]> {
   const out: Stripe.Subscription[] = [];
-  for await (const sub of stripe.subscriptions.list({ status: 'active', limit: 100, expand: ['data.items.data.price'] })) {
-    out.push(sub);
+  // Trials are listed so a notified one shows up (as a skip) until it is paying.
+  for (const status of ['active', 'trialing'] as const) {
+    for await (const sub of stripe.subscriptions.list({ status, limit: 100, expand: ['data.items.data.price'] })) {
+      out.push(sub);
+    }
   }
   return out;
 }
@@ -116,13 +119,18 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
         moved += 1;
       } catch (error) {
         row.result = 'failed';
-        row.error = error instanceof Error ? error.message : String(error);
+        row.error = redactStripeIds(error instanceof Error ? error.message : String(error));
         failed += 1;
       }
     }
   }
 
   return { date: isoDate(now), apply, rows, counts, moved, failed };
+}
+
+/** Stripe error messages quote object ids; keep only each id's last six characters, like the table. */
+export function redactStripeIds(text: string): string {
+  return text.replace(/\b(sub|si|price|cus|in|pi|ch)_[A-Za-z0-9]{7,}/g, (id) => `${id.slice(0, id.indexOf('_'))}_…${id.slice(-6)}`);
 }
 
 export function formatMoney(cents: number | null | undefined, currency: string | null | undefined): string {

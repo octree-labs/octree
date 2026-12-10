@@ -24,8 +24,9 @@
  * NEXT_PUBLIC_APP_URL (billing link). Output masks email addresses and prints
  * only the last six characters of subscription ids.
  */
+// First on purpose: lib/stripe-config.ts picks live or test ids when it loads (scripts/load-env.ts).
+import './load-env';
 import { parseArgs } from 'util';
-import { loadEnvConfig } from '@next/env';
 import Stripe from 'stripe';
 
 import { priceChangeNoticeEmail, type LifecycleEmailContent } from '@/lib/email/lifecycle';
@@ -35,12 +36,12 @@ import {
   PRICE_NOTICE_SENT_KEY,
   billingPeriodLabel,
   isoDate,
+  listAmountCents,
   noticeDecision,
   priceChangeEffectiveDate,
   type PriceChangeAction,
 } from '@/lib/subscription/price-migration';
 
-loadEnvConfig(process.cwd());
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -89,12 +90,15 @@ function formatMoney(cents: number | null | undefined, currency: string | null |
 
 async function listActiveSubscriptions(stripe: Stripe): Promise<Stripe.Subscription[]> {
   const out: Stripe.Subscription[] = [];
-  for await (const sub of stripe.subscriptions.list({
-    status: 'active',
-    limit: 100,
-    expand: ['data.customer', 'data.items.data.price'],
-  })) {
-    out.push(sub);
+  // Trials convert to the same price a few days later, so they get the notice too.
+  for (const status of ['active', 'trialing'] as const) {
+    for await (const sub of stripe.subscriptions.list({
+      status,
+      limit: 100,
+      expand: ['data.customer', 'data.items.data.price'],
+    })) {
+      out.push(sub);
+    }
   }
   return out;
 }
@@ -127,6 +131,7 @@ async function main() {
       period: 'month',
       effectiveDate: longDate(effective),
       billingUrl,
+      annualAmountCents: listAmountCents('annual', 'standard'),
     });
     await sendEmail(values.preview, email, '[preview] ');
     console.log(`Preview sent to ${maskEmail(values.preview)}. Nothing in Stripe was touched.`);
@@ -183,6 +188,8 @@ async function main() {
       period: billingPeriodLabel(item.price.recurring),
       effectiveDate: longDate(effective),
       billingUrl,
+      // Monthly payers are pointed at the annual plan at their own tier.
+      annualAmountCents: target.plan === 'monthly' ? listAmountCents('annual', target.tier) : null,
     });
     try {
       const resendId = await sendEmail(email!, content);

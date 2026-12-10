@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { STRIPE_PRICE_IDS } from '@/lib/stripe-config';
 import {
   PRICE_MIGRATED_KEY,
+  PRICE_CHANGE_ACK_KEY,
   PRICE_NOTICE_SENT_KEY,
   billingPeriodLabel,
   migrateDecision,
@@ -69,6 +70,39 @@ describe('migrateDecision', () => {
     expect(migrateDecision(notified('2026-12-08'), new Date('2027-01-06T12:00:00Z'))).toMatchObject({ action: 'skip', reason: 'notice period ends 2027-01-07' });
     expect(migrateDecision(notified('2026-12-08'), new Date('2027-01-07T00:00:00Z'))).toMatchObject({ action: 'migrate', target: { lookupKey: 'octree_pro_monthly', tier: 'standard' } });
     expect(migrateDecision(notified('2026-12-08'), new Date('2027-02-01T00:00:00Z')).action).toBe('migrate');
+  });
+
+  it('hands a notified subscription whose price is no longer recognised to the owner instead of skipping it', () => {
+    const unknownPrice = { id: 'price_unknown', unit_amount: 999, currency: 'usd' };
+    const notified = { id: 'sub_x', status: 'active', cancel_at_period_end: false, metadata: { [PRICE_NOTICE_SENT_KEY]: '2026-12-08' }, items: { data: [{ id: 'si_x', price: unknownPrice }] } } as any;
+    expect(migrateDecision(notified, new Date('2027-02-01'))).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('notified on 2026-12-08') });
+    expect(noticeDecision(notified)).toMatchObject({ action: 'needs-owner' });
+    const unnotified = { ...notified, metadata: {} };
+    expect(migrateDecision(unnotified, new Date('2027-02-01'))).toMatchObject({ action: 'skip', reason: 'not an Octree Pro plan' });
+    const moved = { ...notified, metadata: { ...notified.metadata, [PRICE_MIGRATED_KEY]: '2027-01-07' } };
+    expect(migrateDecision(moved, new Date('2027-02-01'))).toMatchObject({ action: 'skip', reason: 'already moved on 2027-01-07' });
+  });
+
+  it('leaves multi-item, tiered-price and acknowledged subscriptions as the rules say', () => {
+    const legacy = { id: STRIPE_PRICE_IDS.proAnnual, unit_amount: 999, currency: 'usd' };
+    const base = { id: 'sub_m', status: 'active', cancel_at_period_end: false, metadata: {} } as any;
+    // The non-Pro item first: still the owner's, never a silent skip.
+    const twoItems = { ...base, items: { data: [{ id: 'si_1', price: { id: 'price_credits', unit_amount: 500, currency: 'usd' } }, { id: 'si_2', price: legacy }] } };
+    expect(noticeDecision(twoItems)).toMatchObject({ action: 'needs-owner', reason: '2 items' });
+    const tiered = { ...base, items: { data: [{ id: 'si_1', price: { ...legacy, unit_amount: null } }] } };
+    expect(noticeDecision(tiered)).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('unit_amount') });
+    const acked = { ...base, metadata: { [PRICE_CHANGE_ACK_KEY]: 'left at cad 10' }, items: { data: [{ id: 'si_1', price: { id: 'price_cad', unit_amount: 1000, currency: 'cad' } }] } };
+    expect(noticeDecision(acked)).toMatchObject({ action: 'skip', reason: 'acknowledged by owner (left at cad 10)' });
+    expect(migrateDecision(acked, new Date('2027-02-01'))).toMatchObject({ action: 'skip' });
+  });
+
+  it('notifies a trial on an old price but moves it only once it is paying', () => {
+    const legacy = { id: STRIPE_PRICE_IDS.proAnnual, unit_amount: 999, currency: 'usd' };
+    const trial = { id: 'sub_t', status: 'trialing', cancel_at_period_end: false, metadata: {}, items: { data: [{ id: 'si_1', price: legacy }] } } as any;
+    expect(noticeDecision(trial)).toMatchObject({ action: 'notify' });
+    const notifiedTrial = { ...trial, metadata: { [PRICE_NOTICE_SENT_KEY]: '2026-12-08' } };
+    expect(migrateDecision(notifiedTrial, new Date('2027-02-01'))).toMatchObject({ action: 'skip', reason: 'status trialing' });
+    expect(migrateDecision({ ...notifiedTrial, status: 'active' }, new Date('2027-02-01'))).toMatchObject({ action: 'migrate' });
   });
 
   it('never moves a subscription that was not notified', () => {

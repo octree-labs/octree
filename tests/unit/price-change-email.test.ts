@@ -9,6 +9,22 @@ describe('priceChangeNoticeEmail', () => {
     period: 'month',
     effectiveDate: 'January 7, 2027',
     billingUrl: 'https://app.useoctree.com/settings',
+    annualAmountCents: 23700,
+  });
+
+  it('suggests the annual plan at the amount given, and leaves it out when none is given', () => {
+    expect(email.text).toContain('$237 a year, about $19.75 a month');
+    const regional = priceChangeNoticeEmail({
+      currentPrice: '$5.99', newPrice: '$17.97', period: 'month', effectiveDate: 'January 7, 2027',
+      billingUrl: 'https://app.useoctree.com/settings', annualAmountCents: 14100,
+    });
+    expect(regional.text).toContain('$141 a year, about $11.75 a month');
+    expect(regional.text).not.toContain('$237');
+    const annual = priceChangeNoticeEmail({
+      currentPrice: '$79', newPrice: '$237', period: 'year', effectiveDate: 'January 7, 2027',
+      billingUrl: 'https://app.useoctree.com/settings',
+    });
+    expect(annual.text).not.toMatch(/rather pay once a year/);
   });
 
   it('states both prices, the effective date and how to cancel', () => {

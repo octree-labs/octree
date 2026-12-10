@@ -8,7 +8,7 @@
 
 <p align="center">
 Write, edit, and compile LaTeX with AI assistance. Chat with Claude to generate documents,<br/>
-get intelligent edit suggestions, and collaborate in real time.
+get intelligent edit suggestions, and compile your documents to PDF.
 </p>
 
 <p align="center">

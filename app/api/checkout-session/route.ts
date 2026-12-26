@@ -194,8 +194,16 @@ export async function POST(request: Request) {
     // First-time buyer: nothing bought by our tables, and no Octree
     // subscription on the user's Stripe customer (the promotion code this
     // replaces was restricted to first-time transactions by Stripe itself).
-    const firstTimeBuyer =
-      intro.firstPurchase && (!customer || !(await hasOctreeSubscriptionHistory(customer.customerId)));
+    const stripeHistory =
+      intro.firstPurchase && customer ? await octreeSubscriptionHistory(customer.customerId) : 'none';
+    // The plan step's guard above reads our row, and Stripe can know of the
+    // subscription first (its webhook still on its way). Answering "no trial
+    // for this account" here would drop the page to pay-today prices, and
+    // the next click would buy a second subscription.
+    if (stripeHistory === 'live' && resolved.source === 'onboarding' && isSubscriptionPlan(resolved.plan)) {
+      return NextResponse.json({ error: ALREADY_SUBSCRIBED_MESSAGE }, { status: 409 });
+    }
+    const firstTimeBuyer = intro.firstPurchase && stripeHistory === 'none';
     const trialDays =
       resolved.withTrial && firstTimeBuyer && isTrialPlan(resolved.plan) && !trialEnd ? intro.trialDays : 0;
     if (resolved.withTrial && trialDays === 0) {
@@ -306,28 +314,32 @@ async function readBillingRow(
   }
 }
 
-/**
- * Whether the Stripe customer has ever had an Octree subscription, in any
- * state. Asked only for an account our tables call a first-time buyer that
- * nevertheless has a Stripe customer: a subscription whose webhook is still
- * on its way (a second click on the plan step must not start a second
- * trial), one whose webhook never landed, or a customer of the other
- * product on this Stripe account, who is a first-time buyer here. A failed
- * read answers false: the tables already said first-time, and a Stripe
- * hiccup must not cost the user their checkout.
- */
-async function hasOctreeSubscriptionHistory(customerId: string): Promise<boolean> {
-  try {
-    const subscriptions = await stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 });
-    return subscriptions.data.some((subscription) => isOctreeSubscription(subscription));
-  } catch (error) {
-    console.error('[checkout] could not read the subscription history of the Stripe customer:', error);
-    return false;
-  }
-}
-
 /** Subscription states in which another onboarding checkout would charge twice. */
 const IN_FLIGHT_SUBSCRIPTION_STATUSES = new Set(['active', 'trialing', 'incomplete', 'past_due']);
+
+/**
+ * The Octree subscriptions the Stripe customer has ever had: `none`, `past`
+ * (all of them over) or `live` (one is running or settling, by
+ * IN_FLIGHT_SUBSCRIPTION_STATUSES). Asked only for an account our tables
+ * call a first-time buyer that nevertheless has a Stripe customer: a
+ * subscription whose webhook is still on its way (a second click on the
+ * plan step must not start a second trial, nor a second subscription), one
+ * whose webhook never landed, or a customer of the other product on this
+ * Stripe account, who is a first-time buyer here. A failed read answers
+ * `none`: the tables already said first-time, and a Stripe hiccup must not
+ * cost the user their checkout.
+ */
+async function octreeSubscriptionHistory(customerId: string): Promise<'none' | 'past' | 'live'> {
+  try {
+    const subscriptions = await stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 });
+    const octree = subscriptions.data.filter((subscription) => isOctreeSubscription(subscription));
+    if (octree.length === 0) return 'none';
+    return octree.some((subscription) => IN_FLIGHT_SUBSCRIPTION_STATUSES.has(subscription.status)) ? 'live' : 'past';
+  } catch (error) {
+    console.error('[checkout] could not read the subscription history of the Stripe customer:', error);
+    return 'none';
+  }
+}
 
 /**
  * Whether the user is Pro already or has a subscription Stripe is still

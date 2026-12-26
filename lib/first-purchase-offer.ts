@@ -62,9 +62,10 @@ export interface FirstPurchaseOfferContext {
   /** Stripe's effective status for the user's subscription, when the caller already has it. */
   stripeStatus?: StripeStatusReport;
   /**
-   * A row in credit_purchases or generation_purchases. The one-off
-   * purchases never write stripe_customer_id, and a spent credit leaves the
-   * balance at 0, so the ledgers are the only record of them.
+   * A row in credit_purchases or generation_purchases, or a bought export
+   * unlock (project_export_unlocks). The one-off purchases never write
+   * stripe_customer_id, and a spent credit leaves the balance at 0, so the
+   * ledgers are the only record of them.
    */
   hasPurchaseHistory?: boolean;
   env?: Record<string, string | undefined>;

@@ -58,11 +58,12 @@ describe('/buy server render', () => {
     mocks.getUser.mockResolvedValue({ data: { user: { id: 'u1', email: 'new@example.com' } }, error: null });
   });
 
-  it('auto-offers to a never-paid user: auth, one user_usage read, two ledger reads', async () => {
+  it('auto-offers to a never-paid user: auth, one user_usage read, three ledger reads', async () => {
     expect(await renderProps()).toEqual({ plan: null, offer: null, autoOffer: 'welcome30' });
     expect(mocks.getUser).toHaveBeenCalledTimes(1);
     expect(mocks.sessionFrom).toHaveBeenCalledTimes(1);
-    expect(mocks.adminFrom).toHaveBeenCalledTimes(2);
+    // credit_purchases, generation_purchases, project_export_unlocks.
+    expect(mocks.adminFrom).toHaveBeenCalledTimes(3);
   });
 
   it('an explicit ?offer= is shown to a first-time buyer, and wins over the auto offer', async () => {

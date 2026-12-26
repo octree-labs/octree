@@ -235,6 +235,7 @@ describe('loadLifecycleRows', () => {
     lifecycle_emails: [],
     credit_purchases: [],
     generation_purchases: [],
+    project_export_unlocks: [],
   });
   const authUsers = [
     { id: 'a', email: 'a@example.com', created_at: '2026-08-01T00:00:00Z' },
@@ -354,5 +355,33 @@ describe('loadLifecycleRows', () => {
       ['b', true],
       ['c', false],
     ]);
+  });
+
+  it('flags a bought export unlock as a purchase, and not the free first export', async () => {
+    const db = fakeDb(
+      {
+        ...baseTables(),
+        paywall_hits: [],
+        project_export_unlocks: [
+          { user_id: 'a', stripe_session_id: 'cs_export_1' },
+          { user_id: 'b', stripe_session_id: null },
+        ],
+      },
+      authUsers
+    );
+    const rows = await loadLifecycleRows(db);
+    expect(rows.missingOptionalTables).toEqual([]);
+    expect(rows.users.map((u) => [u.userId, u.hasOneOffPurchase])).toEqual([
+      ['a', true],
+      ['b', false],
+    ]);
+  });
+
+  it('goes on without the export unlock table (migration applied by hand)', async () => {
+    const { project_export_unlocks: _omit, ...tables } = { ...baseTables(), paywall_hits: [] };
+    const rows = await loadLifecycleRows(fakeDb(tables, authUsers));
+    expect(rows.missingTables).toEqual([]);
+    expect(rows.missingOptionalTables).toEqual(['project_export_unlocks']);
+    expect(rows.users.every((u) => u.hasOneOffPurchase === false)).toBe(true);
   });
 });

@@ -114,22 +114,34 @@ describe('firstPurchaseOfferCopy', () => {
   });
 });
 
-function ledgerAdmin(rows: { credit?: unknown[]; generation?: unknown[]; error?: boolean } = {}) {
+function ledgerAdmin(
+  rows: {
+    credit?: unknown[];
+    generation?: unknown[];
+    /** project_export_unlocks rows of the user. */
+    exportUnlock?: unknown[];
+    /** The project_export_unlocks read fails with this error. */
+    exportUnlockError?: { code?: string; message: string };
+    error?: boolean;
+  } = {}
+) {
+  const answer = (table: string) => {
+    if (rows.error) return { data: null, error: { message: 'boom' } };
+    if (table === 'project_export_unlocks') {
+      return rows.exportUnlockError
+        ? { data: null, error: rows.exportUnlockError }
+        : { data: rows.exportUnlock ?? [], error: null };
+    }
+    return { data: table === 'credit_purchases' ? (rows.credit ?? []) : (rows.generation ?? []), error: null };
+  };
   const from = vi.fn((table: string) => ({
-    select: () => ({
-      eq: () => ({
-        limit: async () =>
-          rows.error
-            ? { data: null, error: { message: 'boom' } }
-            : { data: table === 'credit_purchases' ? (rows.credit ?? []) : (rows.generation ?? []), error: null },
-      }),
-    }),
+    select: () => ({ eq: () => ({ limit: async () => answer(table) }) }),
   }));
   return { from } as any;
 }
 
 describe('resolveFirstPurchaseOffer (purchase ledgers)', () => {
-  it('offers when both ledgers are empty', async () => {
+  it('offers when the ledgers are empty', async () => {
     const admin = ledgerAdmin();
     await expect(resolveFirstPurchaseOffer(admin, 'u1', freeRow(), { now: NOW })).resolves.toBe('welcome30');
     expect(admin.from).toHaveBeenCalledWith('credit_purchases');
@@ -139,6 +151,29 @@ describe('resolveFirstPurchaseOffer (purchase ledgers)', () => {
   it('withholds after a credit pack or a generation purchase', async () => {
     await expect(resolveFirstPurchaseOffer(ledgerAdmin({ credit: [{ id: 'x' }] }), 'u1', freeRow())).resolves.toBeNull();
     await expect(resolveFirstPurchaseOffer(ledgerAdmin({ generation: [{ id: 'x' }] }), 'u1', freeRow())).resolves.toBeNull();
+  });
+
+  it('withholds after a bought export unlock, which leaves no other trace', async () => {
+    const admin = ledgerAdmin({ exportUnlock: [{ stripe_session_id: 'cs_export_1' }] });
+    await expect(resolveFirstPurchaseOffer(admin, 'u1', freeRow())).resolves.toBeNull();
+    expect(admin.from).toHaveBeenCalledWith('project_export_unlocks');
+    // Next to the free first export, too.
+    const both = ledgerAdmin({ exportUnlock: [{ stripe_session_id: null }, { stripe_session_id: 'cs_export_1' }] });
+    await expect(resolveFirstPurchaseOffer(both, 'u1', freeRow())).resolves.toBeNull();
+  });
+
+  it('still offers after the free first export alone: nothing was paid for it', async () => {
+    const admin = ledgerAdmin({ exportUnlock: [{ stripe_session_id: null }] });
+    await expect(resolveFirstPurchaseOffer(admin, 'u1', freeRow(), { now: NOW })).resolves.toBe('welcome30');
+  });
+
+  it('still offers while the export unlock table does not exist, and fails closed on any other error of that read', async () => {
+    const missing = ledgerAdmin({ exportUnlockError: { code: '42P01', message: 'relation does not exist' } });
+    await expect(resolveFirstPurchaseOffer(missing, 'u1', freeRow(), { now: NOW })).resolves.toBe('welcome30');
+
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const down = ledgerAdmin({ exportUnlockError: { message: 'db down' } });
+    await expect(resolveFirstPurchaseOffer(down, 'u1', freeRow(), { now: NOW })).resolves.toBeNull();
   });
 
   it('fails closed on a ledger error', async () => {
@@ -164,12 +199,12 @@ describe('firstPurchaseOfferForUser (/buy)', () => {
 
   beforeEach(() => mocks.resolveStripeCustomer.mockReset());
 
-  it('offers to a never-paid user: one user_usage read, two ledger reads, no Stripe', async () => {
+  it('offers to a never-paid user: one user_usage read, three ledger reads, no Stripe', async () => {
     const session = sessionClient(freeRow());
     const admin = ledgerAdmin();
     await expect(firstPurchaseOfferForUser(session, () => admin, user, NOW)).resolves.toBe('welcome30');
     expect(session.from).toHaveBeenCalledTimes(1);
-    expect(admin.from).toHaveBeenCalledTimes(2);
+    expect(admin.from).toHaveBeenCalledTimes(3);
     expect(mocks.resolveStripeCustomer).not.toHaveBeenCalled();
   });
 

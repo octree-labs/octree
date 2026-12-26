@@ -123,6 +123,17 @@ beforeEach(() => {
   mocks.ledgerLimit.mockResolvedValue({ data: [], error: null });
 });
 
+/** The service-role read of project_export_unlocks answers `rows`; the other ledgers stay empty. */
+function exportUnlockRows(rows: Array<Record<string, unknown>>) {
+  mocks.adminFrom.mockImplementation((table: string) => ({
+    select: () => ({
+      eq: () => ({
+        limit: table === 'project_export_unlocks' ? async () => ({ data: rows, error: null }) : mocks.ledgerLimit,
+      }),
+    }),
+  }));
+}
+
 function post(body: unknown) {
   return new Request('http://localhost/api/checkout-session', {
     method: 'POST',
@@ -398,6 +409,20 @@ describe('POST /api/checkout-session offers', () => {
     warn.mockRestore();
   });
 
+  it('opens at full price when an export unlock was bought (the only record of it is its own table)', async () => {
+    exportUnlockRows([{ stripe_session_id: 'cs_export_1' }]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
+    expectFullPrice();
+    warn.mockRestore();
+  });
+
+  it('still discounts someone who only used the free first export (no Stripe session on the row)', async () => {
+    exportUnlockRows([{ stripe_session_id: null }]);
+    expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
+    expect(mocks.sessionsCreate.mock.calls[0][0].discounts).toEqual([{ coupon: 'octree-first-month-30' }]);
+  });
+
   it('opens at full price when the ledgers cannot be read (fails closed, never blocks the sale)', async () => {
     mocks.ledgerLimit.mockResolvedValue({ data: null, error: { message: 'db down' } });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -428,6 +453,18 @@ describe('POST /api/checkout-session offers', () => {
       expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
 
       expect(mocks.subscriptionsList).toHaveBeenCalledWith({ customer: 'cus_1', status: 'all', limit: 100 });
+      expectFullPrice();
+      warn.mockRestore();
+    });
+
+    it('outside the plan step a live Octree subscription still only costs the discount', async () => {
+      mocks.subscriptionsList.mockResolvedValue({
+        data: [{ id: 'sub_1', status: 'active', metadata: { app: 'octree', user_id: 'user-1' } }],
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      expect((await POST(post({ plan: 'monthly', offer: 'welcome30', source: 'buy' }))).status).toBe(200);
+
       expectFullPrice();
       warn.mockRestore();
     });
@@ -957,6 +994,11 @@ describe('POST /api/checkout-session free trial', () => {
     await expectRefused(trialBody('monthly'));
   });
 
+  it('refuses when an export unlock was bought', async () => {
+    exportUnlockRows([{ stripe_session_id: 'cs_export_1' }]);
+    await expectRefused(trialBody('monthly'));
+  });
+
   it('refuses when the ledgers cannot be read (fails closed)', async () => {
     mocks.ledgerLimit.mockResolvedValue({ data: null, error: { message: 'db down' } });
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -980,14 +1022,27 @@ describe('POST /api/checkout-session free trial', () => {
   describe('with a Stripe customer on file', () => {
     beforeEach(() => mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_1' }));
 
-    it('refuses a second trial while the first one’s webhook is still on its way', async () => {
-      // Our row is untouched (the webhook has not landed) but Stripe already has the trialing subscription.
-      mocks.subscriptionsList.mockResolvedValue({
-        data: [{ id: 'sub_trial', status: 'trialing', metadata: { app: 'octree', user_id: 'user-1' } }],
-      });
-      await expectRefused(trialBody('monthly'));
-      expect(mocks.subscriptionsList).toHaveBeenCalledWith({ customer: 'cus_1', status: 'all', limit: 100 });
-    });
+    it.each(['trialing', 'active', 'incomplete', 'past_due'])(
+      'refuses a second trial as "already subscribed" while the first one’s webhook is still on its way (%s)',
+      async (status) => {
+        // Our row is untouched (the webhook has not landed) but Stripe already has the subscription.
+        mocks.subscriptionsList.mockResolvedValue({
+          data: [{ id: 'sub_trial', status, metadata: { app: 'octree', user_id: 'user-1' } }],
+        });
+
+        const response = await POST(post(trialBody('monthly')));
+
+        expect(response.status).toBe(409);
+        const body = await response.json();
+        // Not `trial_unavailable`: that answer drops the plan step to
+        // pay-today prices, and the next click would buy a second subscription.
+        expect(body.code).toBeUndefined();
+        expect(body.error).toMatch(/already have an Octree Pro subscription/);
+        expect(mocks.sessionsCreate).not.toHaveBeenCalled();
+        expect(mocks.captureEvent).not.toHaveBeenCalled();
+        expect(mocks.subscriptionsList).toHaveBeenCalledWith({ customer: 'cus_1', status: 'all', limit: 100 });
+      }
+    );
 
     it('refuses after a cancelled trial, even if our row never heard of it', async () => {
       mocks.subscriptionsList.mockResolvedValue({

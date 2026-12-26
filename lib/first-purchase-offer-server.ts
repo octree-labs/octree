@@ -3,6 +3,7 @@ import 'server-only';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import type { CheckoutOfferId } from '@/lib/checkout-offers';
+import { isMissingExportUnlockSchema } from '@/lib/export-unlock';
 import { hasUnlimitedEdits } from '@/lib/paywall';
 import {
   FIRST_PURCHASE_OFFER_ID,
@@ -15,23 +16,40 @@ import {
 import { trialDaysFor, type TrialRow } from '@/lib/trial';
 
 /**
- * True when the user has a one-off purchase on record (credit pack or
- * single generation). Both ledgers are service-role only, so `admin` is
- * the service-role client. Two `limit 1` existence reads, in parallel, on
- * the user_id indexes (credit_purchases_user_id_idx,
- * generation_purchases_user_id_idx). Throws on a query error: the caller
- * fails closed.
+ * True when the user has a one-off purchase on record (credit pack, single
+ * generation or export unlock). The ledgers are service-role only, so
+ * `admin` is the service-role client. Three small existence reads, in
+ * parallel, on the user_id indexes (credit_purchases_user_id_idx,
+ * generation_purchases_user_id_idx, project_export_unlocks_user_id_idx).
+ * Throws on a query error: the caller fails closed.
  */
 async function hasOneOffPurchase(admin: SupabaseClient<any, any, any>, userId: string): Promise<boolean> {
-  const [credits, generations] = await Promise.all([
+  const [credits, generations, unlocks] = await Promise.all([
     admin.from('credit_purchases').select('id').eq('user_id', userId).limit(1),
     admin.from('generation_purchases').select('id').eq('user_id', userId).limit(1),
+    // project_export_unlocks also holds the free first export: a row with no
+    // Stripe session, at most one per user (the partial unique index of
+    // migration 20261108120000). Two rows therefore always include a bought
+    // unlock when the user has one.
+    admin.from('project_export_unlocks').select('stripe_session_id').eq('user_id', userId).limit(2),
   ]);
   if (credits.error) throw credits.error;
   if (generations.error) throw generations.error;
+  // The unlock table arrives with a migration applied by hand
+  // (lib/export-unlock.ts): while it is missing, nobody has bought one.
+  if (unlocks.error && !isMissingExportUnlockSchema(unlocks.error)) throw unlocks.error;
   // A Deadline Pass sets user_usage.pro_until, which neverPurchased already
-  // rules out; no third ledger read is needed.
-  return (credits.data?.length ?? 0) > 0 || (generations.data?.length ?? 0) > 0;
+  // rules out; no fourth ledger read is needed.
+  return (
+    (credits.data?.length ?? 0) > 0 ||
+    (generations.data?.length ?? 0) > 0 ||
+    isPaidExportUnlock(unlocks.data)
+  );
+}
+
+/** Whether any of these project_export_unlocks rows was bought (the free first export has no Stripe session). */
+function isPaidExportUnlock(rows: Array<{ stripe_session_id?: string | null }> | null | undefined): boolean {
+  return (rows ?? []).some((row) => !!row?.stripe_session_id);
 }
 
 /**
@@ -111,7 +129,7 @@ export async function resolveFirstPurchaseOffer(
  * The intro offers for the signed-in user of a server-rendered page (/buy)
  * or of GET /api/offer, by the same rule GET /api/subscription-status and
  * the checkout route use: the user_usage row, the allowlist and the ledgers
- * (no Stripe call). One user_usage read, plus the two ledger reads only for
+ * (no Stripe call). One user_usage read, plus the three ledger reads only for
  * an eligible row. Never throws; any failure is no offer and no trial.
  */
 export async function introOffersForUser(

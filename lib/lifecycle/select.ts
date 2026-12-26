@@ -113,9 +113,10 @@ export interface LifecycleUserRow {
    */
   onboardingCompleted?: boolean | null;
   /**
-   * The user has a credit_purchases or generation_purchases row: they have
-   * paid Octree before (credit pack, single generation), so a first-time-only
-   * promotion code would be refused at checkout. Loaded for warm_lead_offer.
+   * The user has a credit_purchases or generation_purchases row, or a bought
+   * project_export_unlocks row: they have paid Octree before (credit pack,
+   * single generation, export unlock), so the checkout withholds the
+   * first-purchase discount. Loaded for warm_lead_offer.
    */
   hasOneOffPurchase?: boolean;
 }

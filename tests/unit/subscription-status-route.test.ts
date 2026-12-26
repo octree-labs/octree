@@ -522,16 +522,23 @@ describe('GET /api/subscription-status: first_purchase_offer', () => {
     expect(body.first_purchase_offer).toBe('welcome30');
   });
 
-  it('query budget for a never-paid user: 1 session read, the 2 ledger reads, no Stripe call beyond the customer lookup main already made', async () => {
+  it('is null once an export unlock was bought', async () => {
+    ledgerRows.project_export_unlocks = [{ id: 'unlock-1', stripe_session_id: 'cs_export_1' }];
+    const body = await (await GET()).json();
+    expect(body.first_purchase_offer).toBeNull();
+  });
+
+  it('query budget for a never-paid user: 1 session read, the 3 ledger reads, no Stripe call beyond the customer lookup main already made', async () => {
     const body = await (await GET()).json();
     expect(body.first_purchase_offer).toBe('welcome30');
     // Route's own user_usage read (resolveStripeCustomer, mocked here, adds
     // its stripe_customer_id read and one customers.list, as on main).
     expect(mocks.userFrom).toHaveBeenCalledTimes(1);
-    // Plus the free first export lookup (one free_first row read).
+    // The three ledgers, plus the free first export lookup (one free_first row read).
     expect(mocks.adminFrom.mock.calls.map((c: unknown[]) => c[0])).toEqual([
       'credit_purchases',
       'generation_purchases',
+      'project_export_unlocks',
       'project_export_unlocks',
     ]);
     expect(mocks.resolveStripeCustomer).toHaveBeenCalledTimes(1);

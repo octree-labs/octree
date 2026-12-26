@@ -9,7 +9,7 @@ import {
 import { track } from '@/lib/analytics/track';
 import { recordPaywallHit } from '@/lib/requests/paywall';
 import type { CheckoutOfferId } from '@/lib/checkout-offers';
-import type { OfferVariant } from '@/lib/offer-v2/variant';
+import type { OfferVariantTag } from '@/lib/offer-v2/variant';
 
 interface PaywallState {
   open: boolean;
@@ -35,10 +35,11 @@ interface PaywallState {
    */
   context: PaywallContext | null;
   /**
-   * The `onboarding-offer-v2` variant (GET /api/offer, set by the dialog);
-   * null until known. Tagged on `paywall_shown`.
+   * What `paywall_shown` carries as `offer_variant` (GET /api/offer, set by
+   * the dialog): the arm for an account the experiment assigned,
+   * `unassigned` otherwise; null until known.
    */
-  offerVariant: OfferVariant | null;
+  offerVariant: OfferVariantTag | null;
 }
 
 export interface PaywallContext {
@@ -94,7 +95,7 @@ export const PaywallActions = {
       void recordPaywallHit(feature, reason);
     }
   },
-  setOfferVariant(offerVariant: OfferVariant | null) {
+  setOfferVariant(offerVariant: OfferVariantTag | null) {
     if (usePaywallStore.getState().offerVariant !== offerVariant) {
       usePaywallStore.setState({ offerVariant });
     }

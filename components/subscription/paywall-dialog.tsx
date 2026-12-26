@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { PlanPicker, type PickerPlan } from '@/components/subscription/plan-picker';
+import { LegalLinks } from '@/components/subscription/legal-links';
 import { createCheckoutSession } from '@/lib/requests/subscription';
 import { FREE_DAILY_EDIT_LIMIT, PRO_FEATURES, PRO_MONTHLY_EDIT_LIMIT } from '@/data/constants';
 import { useRegionalPricing } from '@/hooks/use-regional-pricing';
@@ -23,6 +24,8 @@ import { EXPORT_ALREADY_UNLOCKED_MESSAGE } from '@/lib/export-unlock';
 import { PaywallActions, paywallOfferFor, usePaywall } from '@/stores/paywall';
 import { useOffer } from '@/hooks/use-offer';
 import { guaranteeLine, offerValueStack } from '@/lib/offer-v2/offer';
+import { offerVariantTag } from '@/lib/offer-v2/variant';
+import { planChargeLine } from '@/lib/plan-copy';
 import { AnalyticsEvents } from '@/lib/analytics/events';
 import { track } from '@/lib/analytics/track';
 
@@ -109,20 +112,26 @@ type SingleOffer = {
  *
  * With `offers` including `single` it shows two offers: Generate (reason
  * `generate_quota`) sells one more generation, and Export (with
- * `context.projectId`, from the editor toolbar) sells a $4.99 one-off unlock
- * of export for that project, forever. For Generate: The one-off $2.99 generation credit
- * comes first and carries the primary button: this paywall opens the moment a
- * new account spends its single free generation. On the first day of PostHog
- * data (18 Oct 2026), with Pro on top, all four such users dismissed it at
- * least once (eight dismissals) and only one came back to start a monthly
- * checkout. A $2.99 "finish this document" is the smaller ask; Pro stays one
- * tap below it.
+ * `context.projectId`, from the editor toolbar) sells a one-off unlock of
+ * export for that project, forever. For Generate: the one-off generation
+ * credit comes first and carries the primary button: this paywall opens the
+ * moment a new account spends its single free generation. On the first day
+ * of PostHog data (18 Oct 2026), with Pro on top, all four such users
+ * dismissed it at least once (eight dismissals) and only one came back to
+ * start a monthly checkout. (Four users are too few to settle the order;
+ * it is kept until there is data that says otherwise.) "Finish this
+ * document" is the smaller ask; Pro stays one tap below it.
  *
  * With a first-purchase offer (`firstPurchaseOffer` in the store, from GET
  * /api/subscription-status: a user who has never bought anything) the Pro
- * offer shows 50% off the first month and its button passes the offer to
- * checkout, monthly plan only. The one-off and credit offers are unchanged,
- * and without the offer the dialog renders exactly as it did before.
+ * offer shows the discount on the first month (lib/checkout-offers.ts) and
+ * its button passes the offer to checkout, monthly plan only. It is a
+ * standing offer with no deadline, and the dialog shows none. The one-off
+ * and credit offers are unchanged.
+ *
+ * Order, top to bottom: why the dialog opened, what Pro includes, the
+ * plans, what is charged, the button, then the guarantee and the legal
+ * links. Nothing sits between the plans and the button.
  */
 export function PaywallDialog() {
   const { open, feature, reason, offers, firstPurchaseOffer, context } = usePaywall();
@@ -137,11 +146,14 @@ export function PaywallDialog() {
   const offerResponse = useOffer({ enabled: open });
   const offerVariant = offerResponse?.variant ?? null;
   const isOfferV2 = offerVariant === 'offer_v2';
+  // What events carry: the arm for an account the experiment assigned,
+  // `unassigned` for everyone else (who are shown control).
+  const variantTag = offerVariant ? offerVariantTag(offerVariant, offerResponse?.enrolled) : null;
   useEffect(() => {
     // Sticky: a closed dialog (no request) keeps the last known arm for the
     // next open's `paywall_shown`.
-    if (offerVariant) PaywallActions.setOfferVariant(offerVariant);
-  }, [offerVariant]);
+    if (variantTag) PaywallActions.setOfferVariant(variantTag);
+  }, [variantTag]);
   useEffect(() => {
     if (open) setShowDownsell(false);
   }, [open]);
@@ -234,7 +246,7 @@ export function PaywallDialog() {
       track(AnalyticsEvents.PAYWALL_DOWNSELL_SHOWN, {
         placement: 'dialog',
         offers: singleOffer ? ['pass', 'single'] : ['pass'],
-        offer_variant: 'offer_v2',
+        offer_variant: variantTag ?? 'unassigned',
         ...(feature ? { feature } : {}),
       });
       return;
@@ -394,6 +406,7 @@ export function PaywallDialog() {
             >
               Not now
             </Button>
+            <LegalLinks />
           </div>
         </DialogContent>
       </Dialog>
@@ -409,17 +422,6 @@ export function PaywallDialog() {
         </DialogHeader>
 
         <div className="space-y-5">
-          <PlanPicker
-            plan={plan}
-            onPlanChange={setPlan}
-            source="paywall"
-            creditsOnly={creditsOnly}
-            // Credits buy AI edits only; on the other paywalls they are noise.
-            hideCredits={!creditsOnly && feature !== 'ai-edit'}
-            disabled={isSubmitting !== null}
-            {...(pickerOffer ? { offerPercentOff: CHECKOUT_OFFERS[pickerOffer].percentOff } : {})}
-          />
-
           {!creditsOnly && (
             <ul className="space-y-1.5">
               {(isOfferV2 ? offerValueStack() : [...PRO_FEATURES]).map((text) => (
@@ -431,21 +433,41 @@ export function PaywallDialog() {
             </ul>
           )}
 
+          <PlanPicker
+            plan={plan}
+            onPlanChange={setPlan}
+            source="paywall"
+            creditsOnly={creditsOnly}
+            // Credits buy AI edits only; on the other paywalls they are noise.
+            hideCredits={!creditsOnly && feature !== 'ai-edit'}
+            disabled={isSubmitting !== null}
+            {...(pickerOffer ? { offerPercentOff: CHECKOUT_OFFERS[pickerOffer].percentOff } : {})}
+          />
+
           <div className="space-y-2">
-            {!creditsOnly && guaranteeNote}
             {!creditsOnly && (
-              <Button
-                className="w-full"
-                variant="gradient"
-                onClick={handleSubscribe}
-                disabled={isSubmitting !== null}
-              >
-                {isSubmitting === 'pro'
-                  ? 'Loading...'
-                  : pickerOffer && offerCopy
-                    ? offerCopy.button
-                    : 'Get Octree Pro'}
-              </Button>
+              <>
+                <p className="text-center text-sm text-foreground" data-testid="charge-line">
+                  {planChargeLine({
+                    plan,
+                    catalog: pricing,
+                    firstPaymentPercentOff: pickerOffer ? CHECKOUT_OFFERS[pickerOffer].percentOff : null,
+                  })}
+                </p>
+                <Button
+                  className="w-full"
+                  variant="gradient"
+                  onClick={handleSubscribe}
+                  disabled={isSubmitting !== null}
+                >
+                  {isSubmitting === 'pro'
+                    ? 'Loading...'
+                    : pickerOffer && offerCopy
+                      ? offerCopy.button
+                      : 'Get Octree Pro'}
+                </Button>
+                {guaranteeNote}
+              </>
             )}
             <Button
               variant="link"
@@ -456,6 +478,7 @@ export function PaywallDialog() {
             >
               Not now
             </Button>
+            <LegalLinks />
           </div>
         </div>
       </DialogContent>

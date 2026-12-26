@@ -7,6 +7,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import {
   checkoutAttributionFromMetadata,
   describeCheckoutSessionPlan,
+  describeCheckoutSessionTrial,
   enteredDelinquency,
   exportProjectFromSession,
   generationCreditsFromSession,
@@ -18,16 +19,21 @@ import {
   grantProPass,
   isOctreeCheckoutSession,
   isOctreeSubscription,
+  isTrialStartSession,
   recordStripeEvent,
   revokeProPassForPaymentIntent,
   subscriptionLifecycleEvents,
   trackPurchaseFromCheckoutSession,
+  trackPurchaseFromTrialConversion,
+  trialConversionCandidate,
+  trialConversionFromInvoice,
 } from '@/lib/stripe-webhook';
 import { AnalyticsEvents, type PurchasePlan } from '@/lib/analytics/events';
 import { isPurchasePlan } from '@/lib/checkout-plans';
 import { getUnsubscribeSecret } from '@/lib/email/unsubscribe';
 import { createLifecycleDeps } from '@/lib/lifecycle/deps';
 import { sendCheckoutRecoveryEmail, sendPaymentFailedEmail } from '@/lib/lifecycle/billing-send';
+import { describeAbandonedCheckout, introOfferReturnPath } from '@/lib/lifecycle/billing-recovery';
 import type { LifecycleSendDeps } from '@/lib/lifecycle/send';
 import { effectiveSubscriptionStatus, isProStatus, subscriptionPeriodIso } from '@/lib/stripe-subscription';
 import {
@@ -77,6 +83,17 @@ function lifecycleDeps(supabase: ReturnType<typeof createAdminClient>): Lifecycl
 function ignoreForeignSession(session: Stripe.Checkout.Session) {
   console.log(`[stripe-webhook] ignoring checkout session ${session.id} from another app on this Stripe account`);
   return NextResponse.json({ received: true, ignored: 'foreign_session' });
+}
+
+/**
+ * Whether a recovery email can follow an expired session: Stripe issued a
+ * recovery URL for it, or it carried an introductory offer, whose emails
+ * link back into the app (lib/lifecycle/billing-recovery.ts).
+ */
+function hasWayBack(session: Stripe.Checkout.Session): boolean {
+  if (session.after_expiration?.recovery?.url) return true;
+  const cart = describeAbandonedCheckout(session);
+  return !!cart && introOfferReturnPath(cart) !== null;
 }
 
 function purchasePlanOf(value: string | null | undefined): PurchasePlan | 'unknown' {
@@ -143,7 +160,7 @@ export async function POST(request: Request) {
               console.error('Generation credit purchase without user_id in metadata:', session.id);
             }
           }
-          // The $4.99 export unlock for one project (`metadata.export_project_id`).
+          // The one-off export unlock for one project (`metadata.export_project_id`).
           // A missing migration is logged inside and never throws.
           if (exportProjectFromSession(session)) {
             const unlock = await grantExportUnlock(supabase, session);
@@ -206,11 +223,21 @@ export async function POST(request: Request) {
         } catch (error) {
           console.error('Failed to track purchase conversion:', error);
         }
-        // PostHog `subscription_started` (the "paid" funnel step). Analytics
-        // can never fail the webhook.
+        // PostHog `subscription_started` (the "paid" funnel step), or
+        // `trial_started` for a session that completed with the free trial
+        // and charged nothing: its `subscription_started` comes when the
+        // first invoice after the trial is paid (`invoice.paid` below). The
+        // trial is checked first: Stripe reports a trial start as `paid` as
+        // well (`isTrialStartSession`). Analytics can never fail the
+        // webhook.
         try {
           const userId = session.metadata?.user_id;
-          if (userId && session.payment_status === 'paid') {
+          if (userId && isTrialStartSession(session)) {
+            afterResponse(async () => {
+              const trial = await describeCheckoutSessionTrial(stripe, session);
+              if (trial) await captureServerEvent(userId, AnalyticsEvents.TRIAL_STARTED, trial);
+            });
+          } else if (userId && session.payment_status === 'paid') {
             afterResponse(async () =>
               captureServerEvent(
                 userId,
@@ -380,6 +407,35 @@ export async function POST(request: Request) {
           }
         }
         break;
+      case 'invoice.paid': {
+        // The first charge of a free trial is the sale: the checkout that
+        // started the trial charged nothing, so `subscription_started` and
+        // the Reddit `Purchase` are sent here, when the money arrives
+        // (`trialConversionFromInvoice`). Every other paid invoice, ours or
+        // another product's, is acknowledged and ignored. Once per event
+        // (the idempotency log), so a redelivery does not count the sale
+        // twice; analytics can never fail the webhook.
+        //
+        // The Stripe endpoint must be subscribed to `invoice.paid`: without
+        // it no trial is ever reported as paid.
+        try {
+          const invoice = event.data.object as Stripe.Invoice;
+          const subscriptionId = trialConversionCandidate(invoice);
+          if (subscriptionId) {
+            const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+            const conversion = trialConversionFromInvoice(invoice, subscription);
+            const userId = subscription.metadata?.user_id;
+            if (conversion && userId && (await recordStripeEvent(supabase, event))) {
+              captureServerEventAfterResponse(userId, AnalyticsEvents.SUBSCRIPTION_STARTED, conversion);
+              await trackPurchaseFromTrialConversion(invoice, subscription, conversion);
+            }
+          }
+        } catch (error) {
+          console.error('Trial conversion tracking failed:', error);
+          captureServerExceptionAfterResponse(error, { route: 'api/webhooks/stripe', extra: { step: 'trial_conversion' } });
+        }
+        break;
+      }
       case 'charge.refunded':
       case 'charge.dispute.created': {
         // A Deadline Pass that is fully refunded, or disputed, is taken back
@@ -410,9 +466,12 @@ export async function POST(request: Request) {
       }
       case 'checkout.session.expired': {
         // Abandoned checkout. Stripe attaches `after_expiration.recovery.url`
-        // because the session was created with recovery enabled
-        // (lib/checkout-plans.ts); the recovery email carries it. Keyed on
-        // the session id in the ledger, so a redelivery sends nothing.
+        // when the session was created with recovery enabled
+        // (lib/checkout-plans.ts); the recovery email carries it. A session
+        // with an introductory offer (free trial, first-purchase discount)
+        // has none: its email links back into the app instead
+        // (lib/lifecycle/billing-recovery.ts). Keyed on the session id in
+        // the ledger, so a redelivery sends nothing.
         const expired = event.data.object as Stripe.Checkout.Session;
         if (!isOctreeCheckoutSession(expired)) return ignoreForeignSession(expired);
         const expiredUserId = expired.metadata?.user_id;
@@ -424,7 +483,7 @@ export async function POST(request: Request) {
           amount: typeof expired.amount_total === 'number' ? expired.amount_total / 100 : null,
           currency: expired.currency ? expired.currency.toUpperCase() : null,
           mode: expired.mode,
-          recoverable: Boolean(expired.after_expiration?.recovery?.url),
+          recoverable: hasWayBack(expired),
         });
 
         try {

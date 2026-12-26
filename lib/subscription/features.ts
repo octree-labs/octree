@@ -216,7 +216,7 @@ export interface SubscriptionStatusResponse {
     freeExport?: FreeExportState;
   } & Record<string, unknown>;
   /**
-   * `welcome50` when the user has never bought anything (no stored Stripe
+   * The first-purchase offer (`welcome30`) when the user has never bought anything (no stored Stripe
    * customer, no credits, no one-off purchase, not Pro) and the offer is
    * switched on; computed server-side only (lib/first-purchase-offer.ts).
    * Absent from older responses; treated as null.

@@ -105,8 +105,8 @@ export interface LifecycleRows {
   /**
    * Input-only tables that are not there yet (paywall_hits, migration
    * 20261021120000). Unlike `missingTables` they do not stop a live run:
-   * without them the templates that read them (warm_lead_offer) simply
-   * find nobody, and everything else sends as before.
+   * without them the templates that read them (warm_lead_offer,
+   * plan_step_reminder) simply find nobody, and everything else sends as before.
    */
   missingOptionalTables?: string[];
 }
@@ -115,13 +115,13 @@ export async function loadLifecycleRows(supabase: Db, now: Date = new Date()): P
   const missingTables: string[] = [];
   const missingOptionalTables: string[] = [];
   const paywallSince = new Date(now.getTime() - LIFECYCLE_RULES.warm_lead_offer.lookbackMs).toISOString();
-  const [authUsers, usage, projects, generated, suppressions, prefs, ledger, paywallHits, creditBuyers, generationBuyers] = await Promise.all([
+  const [authUsers, usage, projects, generated, suppressions, prefs, ledger, paywallHits, creditBuyers, generationBuyers, exportUnlocks] = await Promise.all([
     listAllAuthUsers(supabase),
     selectAll((from, to) =>
       supabase
         .from('user_usage')
         .select(
-          'user_id, edit_count, daily_reset_date, is_pro, subscription_status, stripe_customer_id, stripe_subscription_id, current_period_start, current_period_end, pro_until, updated_at, role'
+          'user_id, edit_count, daily_reset_date, is_pro, subscription_status, stripe_customer_id, stripe_subscription_id, current_period_start, current_period_end, pro_until, updated_at, role, onboarding_completed'
         )
         .order('user_id')
         .range(from, to)
@@ -155,7 +155,7 @@ export async function loadLifecycleRows(supabase: Db, now: Date = new Date()): P
       // fails with undefined_column and is reported like a missing table.
       { onMissingTable: () => missingTables.push('lifecycle_emails') }
     ),
-    // The last week of paywall hits, for warm_lead_offer.
+    // The last week of paywall hits, for warm_lead_offer and plan_step_reminder.
     selectAll(
       (from, to) =>
         supabase
@@ -166,8 +166,9 @@ export async function loadLifecycleRows(supabase: Db, now: Date = new Date()): P
           .range(from, to),
       { onMissingTable: () => missingOptionalTables.push('paywall_hits') }
     ),
-    // Anyone who bought a credit pack or a single generation has paid
-    // before: warm_lead_offer's first-time-only code would be refused.
+    // Anyone who bought a credit pack, a single generation or an export
+    // unlock has paid before: the checkout gives warm_lead_offer's discount
+    // to first-time buyers only (lib/first-purchase-offer-server.ts).
     selectAll(
       (from, to) => supabase.from('credit_purchases').select('user_id').order('id').range(from, to),
       { onMissingTable: () => missingOptionalTables.push('credit_purchases') }
@@ -176,8 +177,16 @@ export async function loadLifecycleRows(supabase: Db, now: Date = new Date()): P
       (from, to) => supabase.from('generation_purchases').select('user_id').order('id').range(from, to),
       { onMissingTable: () => missingOptionalTables.push('generation_purchases') }
     ),
+    selectAll(
+      (from, to) =>
+        supabase.from('project_export_unlocks').select('user_id, stripe_session_id').order('id').range(from, to),
+      { onMissingTable: () => missingOptionalTables.push('project_export_unlocks') }
+    ),
   ]);
-  const oneOffBuyers = new Set([...creditBuyers, ...generationBuyers].map((row) => row.user_id));
+  // The free first export is a project_export_unlocks row too, with no
+  // Stripe session: only a bought unlock is a purchase.
+  const exportBuyers = exportUnlocks.filter((row) => !!row.stripe_session_id);
+  const oneOffBuyers = new Set([...creditBuyers, ...generationBuyers, ...exportBuyers].map((row) => row.user_id));
 
   const lastHit = new Map<string, PaywallHit>();
   for (const hit of paywallHits) {
@@ -240,6 +249,7 @@ export async function loadLifecycleRows(supabase: Db, now: Date = new Date()): P
       lastActivityAt: lastActivity.get(user.id) ?? null,
       lastPaywallHit: lastHit.get(user.id) ?? null,
       hasOneOffPurchase: oneOffBuyers.has(user.id),
+      onboardingCompleted: row ? Boolean(row.onboarding_completed) : null,
     };
   });
 

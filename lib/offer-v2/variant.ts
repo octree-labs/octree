@@ -2,9 +2,10 @@
  * The onboarding offer A/B test: PostHog multivariate feature flag
  * `onboarding-offer-v2` with variants `control` (the plan step and paywall
  * as they were) and `offer_v2` (lib/offer-v2/offer.ts: outcome headline,
- * value stack, guarantee, annual first, Deadline Pass, honest first-purchase
- * deadline, downsell). Pure and browser-safe; evaluation is server side
- * (lib/offer-v2/variant-server.ts).
+ * value stack, guarantee, annual first, Deadline Pass, downsell). Both arms
+ * state the charge above the button and offer the same free trial
+ * (lib/trial.ts); neither has a countdown. Pure and browser-safe;
+ * evaluation is server side (lib/offer-v2/variant-server.ts).
  *
  * `NEXT_PUBLIC_OFFER_V2=on|off` forces a variant for everyone (testing on a
  * preview, or an instant rollback without touching PostHog). Anything else,
@@ -59,4 +60,34 @@ export function effectiveOfferVariant(
   override: string | null | undefined
 ): OfferVariant {
   return offerVariantOverride(override) ?? (isOfferVariant(persisted) ? persisted : DEFAULT_OFFER_VARIANT);
+}
+
+/**
+ * What analytics events carry as `offer_variant`. `effectiveOfferVariant`
+ * answers `control` for everyone the experiment never assigned (accounts
+ * from before it, a flag that timed out, a forced variant), because control
+ * is what they are shown. Tagging their events `control` put them in the
+ * control arm of any comparison by event property, so an event carries a
+ * variant only for an account the experiment assigned, and `unassigned`
+ * otherwise.
+ */
+export type OfferVariantTag = OfferVariant | 'unassigned';
+
+export const UNASSIGNED_OFFER_VARIANT = 'unassigned' as const;
+
+export function isOfferVariantTag(value: unknown): value is OfferVariantTag {
+  return value === UNASSIGNED_OFFER_VARIANT || isOfferVariant(value);
+}
+
+/**
+ * Whether the experiment assigned this account's variant: a stored
+ * assignment, and no env override forcing everyone into one arm.
+ */
+export function isEnrolledInOfferExperiment(persisted: unknown, override: string | null | undefined): boolean {
+  return offerVariantOverride(override) === null && isOfferVariant(persisted);
+}
+
+/** The analytics tag for a variant that was shown: the variant when enrolled, `unassigned` otherwise. */
+export function offerVariantTag(variant: OfferVariant, enrolled: boolean | null | undefined): OfferVariantTag {
+  return enrolled ? variant : UNASSIGNED_OFFER_VARIANT;
 }

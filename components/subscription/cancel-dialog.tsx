@@ -102,7 +102,12 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
     setResult(null);
     fetchCancelOffers()
       .then((data) => {
-        if (!cancelled) setOffers(data);
+        if (cancelled) return;
+        setOffers(data);
+        // A trial has nothing to save: no pause (nothing was paid for) and
+        // no discount (lib/stripe-subscription.ts). Straight to the reason,
+        // one step from the cancel the plan step promised.
+        if (data.status === 'trialing') setStep('reason');
       })
       .catch((err) => {
         if (!cancelled) setLoadError(err instanceof Error ? err.message : 'Failed to load subscription');
@@ -156,14 +161,20 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
       setStep('canceled');
     });
 
+  // Before the first charge (the free trial, or billing deferred to the end
+  // of a Deadline Pass): nothing has been paid, so cancelling means "do not
+  // charge me", and the dialog says so instead of offering to keep the plan.
+  const isTrial = offers?.status === 'trialing';
+
   // The save step's offers that still apply: 50% off the next payment
-  // (once per subscription) and a one-month pause.
-  const saveOffers: CancelSaveOffer[] = offers
-    ? [
-        ...(offers.save_offer_available ? (['discount_once'] as const) : []),
-        ...(offers.paused_until == null && offers.effective_status !== 'paused' ? (['pause_1m'] as const) : []),
-      ]
-    : [];
+  // (once per subscription) and a one-month pause. None during a trial.
+  const saveOffers: CancelSaveOffer[] =
+    offers && !isTrial
+      ? [
+          ...(offers.save_offer_available ? (['discount_once'] as const) : []),
+          ...(offers.paused_until == null && offers.effective_status !== 'paused' ? (['pause_1m'] as const) : []),
+        ]
+      : [];
 
   // Before confirming: one save step (if anything is left to offer), then the cancel.
   const handleCancel = () => {
@@ -201,7 +212,7 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
   // second pause is a no-op and a discount would only land on voided invoices.
   const alreadyPaused = offers ? offers.paused_until != null || offers.effective_status === 'paused' : false;
   const isOnFreePlan = offers?.effective_status === 'paused';
-  const canPause = offers ? !alreadyPaused : false;
+  const canPause = offers ? !alreadyPaused && !isTrial : false;
   const canDiscount = offers ? offers.discount_available !== false && !offers.has_discount && !alreadyPaused : false;
   const hasOffers = canPause || canDiscount;
   const periodEndLabel = offers ? formatDate(offers.current_period_end) : '';
@@ -223,7 +234,9 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
                   ? 'Two ways to keep Octree Pro without paying full price right now.'
                   : isOnFreePlan
                     ? 'Your subscription is paused and you are on the free plan. Cancelling turns off renewal for good; your projects stay.'
-                    : 'Cancelling turns off renewal. You keep Pro until the end of the current period.'}
+                    : isTrial
+                      ? `Cancelling now means nothing is charged. You keep Pro until ${periodEndLabel || 'the trial ends'}.`
+                      : 'Cancelling turns off renewal. You keep Pro until the end of the current period.'}
               </DialogDescription>
             </DialogHeader>
 
@@ -311,7 +324,7 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
 
             <DialogFooter className="sm:justify-between">
               <Button variant="outline" onClick={handleClose} disabled={busy !== null}>
-                Keep subscription
+                {isTrial ? 'Keep trial' : 'Keep subscription'}
               </Button>
               <Button
                 variant="ghost"
@@ -330,7 +343,9 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
             <DialogHeader>
               <DialogTitle>Why are you cancelling?</DialogTitle>
               <DialogDescription>
-                One answer helps us fix the right thing. You keep Pro until the end of the current period.
+                {isTrial
+                  ? `One answer helps us fix the right thing. Nothing will be charged, and you keep Pro until ${periodEndLabel || 'the trial ends'}.`
+                  : 'One answer helps us fix the right thing. You keep Pro until the end of the current period.'}
               </DialogDescription>
             </DialogHeader>
 
@@ -403,6 +418,8 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
                     <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                     Cancelling...
                   </>
+                ) : isTrial ? (
+                  'Cancel trial'
                 ) : (
                   'Cancel subscription'
                 )}
@@ -534,8 +551,9 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
         {step === 'canceled' && (
           <>
             <DialogHeader>
-              <DialogTitle>Renewal turned off</DialogTitle>
+              <DialogTitle>{isTrial ? 'Trial cancelled' : 'Renewal turned off'}</DialogTitle>
               <DialogDescription>
+                {isTrial ? 'Nothing will be charged. ' : ''}
                 {result?.periodEnd
                   ? `You keep Pro until ${formatDate(result.periodEnd)}. Your projects stay after that too.`
                   : 'You keep Pro until the end of the current period. Your projects stay after that too.'}

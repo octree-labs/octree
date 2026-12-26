@@ -16,7 +16,8 @@ import {
  * and a fresh Stripe account needs no manual setup.
  *
  * A keyed price is reused only while its amount matches PRICE_DEFINITIONS.
- * When a list price changes (the 2026-12-08 increase), the old price stays
+ * When a list price changes (the 2026-12-08 increase of the plans, the
+ * 2026-12-26 increase of the one-off purchases), the old price stays
  * active for the subscribers still on it and a new price takes the key over
  * (`transfer_lookup_key`), so the amount the app shows is always the amount
  * Stripe charges. The monthly plan's first keyed price is created on the
@@ -64,30 +65,32 @@ export const PRICE_DEFINITIONS: Record<PriceLookupKey, PriceDefinition> = {
     currency: 'usd',
     recurring: { interval: 'year' },
   },
+  // The key keeps its old name (it is how the live price is found); the
+  // plan is a subscription and is called the Semester plan everywhere.
   octree_semester_pass: {
-    productName: 'Octree Semester Pass',
+    productName: 'Octree Pro (Semester plan)',
     unitAmount: 8700,
     currency: 'usd',
     recurring: { interval: 'month', interval_count: 4 },
   },
   octree_credits_100: {
     productName: '100 AI edit credits',
-    unitAmount: 500,
+    unitAmount: 1500,
     currency: 'usd',
   },
   octree_generate_single: {
     productName: 'One AI document generation',
-    unitAmount: 299,
+    unitAmount: 899,
     currency: 'usd',
   },
   octree_export_single: {
     productName: 'Octree — Export this document',
-    unitAmount: 499,
+    unitAmount: 1499,
     currency: 'usd',
   },
   octree_deadline_pass_7d: {
     productName: 'Octree Deadline Pass (7 days of Pro)',
-    unitAmount: 499,
+    unitAmount: 1499,
     currency: 'usd',
   },
 };

@@ -183,15 +183,24 @@ export function cancellationComment(comment: string | undefined, missingFeature:
   return parts.join(' | ').slice(0, CANCEL_COMMENT_MAX_LENGTH);
 }
 
-export type SaveOfferEligibility = 'eligible' | 'already_used' | 'other_offer_used' | 'has_discount' | 'paused';
+export type SaveOfferEligibility =
+  | 'eligible'
+  | 'already_used'
+  | 'other_offer_used'
+  | 'has_discount'
+  | 'paused'
+  | 'trialing';
 
 /**
  * Whether the save step's 50%-off-once discount can be applied: never twice
  * on one subscription (the metadata flag outlives the one-invoice coupon),
  * never on top of another discount, never while paused (the invoice it
- * would land on is voided).
+ * would land on is voided), and never before the first charge (`trialing`):
+ * a free trial is the one introductory offer a subscription gets, and a
+ * discount on top of it would be a second.
  */
 export function saveOfferEligibility(subscription: SubscriptionLike): SaveOfferEligibility {
+  if (subscription.status === 'trialing') return 'trialing';
   if (subscription.metadata?.[SAVE_OFFER_USED_KEY]) return 'already_used';
   if (subscription.metadata?.[SAVE_DISCOUNT_USED_KEY]) return 'other_offer_used';
   if (subscriptionHasDiscount(subscription)) return 'has_discount';
@@ -202,9 +211,11 @@ export function saveOfferEligibility(subscription: SubscriptionLike): SaveOfferE
 /**
  * The first screen's 50%-off-2-months discount (app/api/subscription/
  * discount): refused once either save discount has been used on the
- * subscription, or while any discount is applied, or while paused.
+ * subscription, or while any discount is applied, or while paused, or
+ * before the first charge (see `saveOfferEligibility`).
  */
 export function saveDiscountEligibility(subscription: SubscriptionLike): SaveOfferEligibility {
+  if (subscription.status === 'trialing') return 'trialing';
   if (subscription.metadata?.[SAVE_DISCOUNT_USED_KEY]) return 'already_used';
   if (subscription.metadata?.[SAVE_OFFER_USED_KEY]) return 'other_offer_used';
   if (subscriptionHasDiscount(subscription)) return 'has_discount';
@@ -281,22 +292,24 @@ export function planKindFromInterval(recurring: PriceIntervalLike | null | undef
 
 /**
  * The status card's one-line plan description, e.g. "Annual, renews 1/2/2027"
- * or "Semester pass until 1/2/2027". `cancelAtPeriodEnd` turns "renews" into
- * "ends".
+ * or "Semester plan, renews 1/2/2027". `cancelAtPeriodEnd` turns "renews"
+ * into "ends"; `trialing` (nothing charged yet: the period is the trial)
+ * turns it into "first charge".
  */
 export function describePlanPeriod(
   recurring: PriceIntervalLike | null | undefined,
   periodEnd: Date,
   cancelAtPeriodEnd: boolean,
-  formatDate: (d: Date) => string = (d) => d.toLocaleDateString()
+  formatDate: (d: Date) => string = (d) => d.toLocaleDateString(),
+  trialing: boolean = false
 ): string {
   const when = formatDate(periodEnd);
-  const verb = cancelAtPeriodEnd ? 'ends' : 'renews';
+  const verb = cancelAtPeriodEnd ? 'ends' : trialing ? 'first charge' : 'renews';
   switch (planKindFromInterval(recurring)) {
     case 'annual':
       return `Annual, ${verb} ${when}`;
     case 'semester':
-      return cancelAtPeriodEnd ? `Semester pass until ${when}` : `Semester pass until ${when}, then renews`;
+      return `Semester plan, ${verb} ${when}`;
     case 'monthly':
       return `Monthly, ${verb} ${when}`;
     case 'weekly':

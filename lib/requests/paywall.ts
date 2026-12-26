@@ -1,6 +1,5 @@
 import { createClient } from '@/lib/supabase/client';
-import type { PaywallReason } from '@/lib/analytics/events';
-import type { ProFeature } from '@/lib/subscription/features';
+import type { PaywallFeature, PaywallReason } from '@/lib/analytics/events';
 import type { TablesInsert } from '@/database.types';
 
 /**
@@ -13,12 +12,14 @@ export function isLeadPaywallReason(reason: PaywallReason): boolean {
 }
 
 /**
- * Records that the paywall opened for the signed-in user (table
- * `paywall_hits`, migration 20261021120000). The daily lifecycle cron reads
- * it for the warm_lead_offer email. Fire-and-forget: never throws, so a
+ * Records that a paywall was shown to the signed-in user (table
+ * `paywall_hits`, migration 20261021120000): the in-product dialog, or the
+ * onboarding plan step (`feature: 'onboarding'`). The daily lifecycle cron
+ * reads it: the dialog's hits for the warm_lead_offer email, the plan
+ * step's for plan_step_reminder. Fire-and-forget: never throws, so a
  * pending migration, an RLS refusal or a network error cannot reach the UI.
  */
-export async function recordPaywallHit(feature: ProFeature, reason: PaywallReason): Promise<void> {
+export async function recordPaywallHit(feature: PaywallFeature, reason: PaywallReason): Promise<void> {
   try {
     // Browser only: the store can be imported during SSR, and a hit is a
     // user action in an open tab.

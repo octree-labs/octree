@@ -12,6 +12,7 @@ import type { PriceTier } from '@/lib/regional-pricing';
 import { PRO_PASS_DAYS } from '@/data/constants';
 import { guaranteeLine } from '@/lib/offer-v2/offer';
 import type { OfferVariant } from '@/lib/offer-v2/variant';
+import { isTrialPlan } from '@/lib/trial';
 
 /**
  * What /api/checkout-session sells, and how a request body maps onto it.
@@ -21,15 +22,15 @@ import type { OfferVariant } from '@/lib/offer-v2/variant';
  * - `monthly`, `annual`, `semester`: recurring Pro plans (Checkout
  *   `mode: 'subscription'`).
  * - `credits_100`: a one-time pack of 100 AI edit credits (`mode: 'payment'`).
- * - `generate_single`: one $2.99 document generation credit (`mode:
+ * - `generate_single`: one document generation credit (`mode:
  *   'payment'`, `metadata.generation_credits`; the webhook grants it through
  *   grant_generation_purchase and the buyer lands back on /generate).
- * - `export_single`: a $4.99 unlock of PDF/ZIP export for ONE project,
+ * - `export_single`: a one-off unlock of PDF/ZIP export for ONE project,
  *   forever (`mode: 'payment'`, `metadata.export_project_id`; the webhook
  *   writes project_export_unlocks through grant_export_unlock and the buyer
  *   lands back on the project with `?export=unlocked`). Requires a
  *   `projectId` the signed-in user owns (the route checks it).
- * - `deadline_pass`: a one-off $4.99 Deadline Pass, PRO_PASS_DAYS days of
+ * - `deadline_pass`: a one-off Deadline Pass, PRO_PASS_DAYS days of
  *   Pro (`mode: 'payment'`, `metadata.pro_pass_days`; the webhook and
  *   /success extend user_usage.pro_until through grant_pro_pass, and the
  *   buyer lands on /success, which continues to `successPath`).
@@ -158,6 +159,11 @@ export type ResolvedCheckoutPlan =
   | ({
       ok: true;
       plan: PurchasePlan;
+      /**
+       * The browser asked for the free trial (it showed trial wording). A
+       * request only: the route grants it when the account is eligible
+       * (lib/trial.ts) and answers 409 when it is not.
+       */
       withTrial: boolean;
       /**
        * A known offer (lib/checkout-offers.ts) that applies to `plan`. An
@@ -279,19 +285,26 @@ export interface CheckoutSessionInput {
   customerId: string | null;
   email: string | null | undefined;
   origin: string;
-  withTrial: boolean;
+  /**
+   * Days of free trial the route granted (lib/trial.ts): the subscription
+   * starts with `trial_period_days`, a card is collected and nothing is
+   * charged today. Only the monthly and annual plans take one; 0 or absent
+   * for none. A trial session never carries a discount or a promotion-code
+   * box (one introductory offer per checkout).
+   */
+  trialDays?: number;
   /** Which button started the checkout, and how the visitor reached /generate. */
   source?: CheckoutSource;
   entry?: GenerateEntry;
   /** Unix seconds; defaults to now. Injected so the expiry is testable. */
   nowSeconds?: number;
   /**
-   * An offer to apply, with the Stripe promotion code id it resolved to
+   * An offer to apply, with the Stripe coupon id it resolved to
    * (lib/checkout-offers-stripe.ts). Both or neither: without the id the
    * session is a plain one with the promotion code box.
    */
   offer?: CheckoutOfferId;
-  promotionCodeId?: string | null;
+  couponId?: string | null;
   /** `export_single` only: the (ownership-checked) project to unlock. */
   projectId?: string;
   /** The page the checkout was started from (`resolveReturnPath`). */
@@ -313,16 +326,32 @@ export interface CheckoutSessionInput {
    * Subscription plans: `subscription_data.trial_end` (unix seconds), set
    * by the route when the buyer has a Deadline Pass running for more than
    * 48 hours (lib/subscription/pass-trial.ts), so billing starts when the
-   * pass ends. Takes precedence over `withTrial`.
+   * pass ends. Takes precedence over `trialDays`.
    */
   trialEnd?: number;
   /**
-   * The `onboarding-offer-v2` variant (lib/offer-v2/variant-server.ts),
-   * written to the metadata so `subscription_started` can be split by it.
-   * `offer_v2` also shows the money-back guarantee on the Checkout page
-   * (`custom_text.submit.message`) for Pro plans (subscription or pass).
+   * The `onboarding-offer-v2` variant the buyer is shown
+   * (lib/offer-v2/variant-server.ts), written to the metadata. `offer_v2`
+   * also shows the money-back guarantee on the Checkout page
+   * (`custom_text.submit.message`) for Pro plans that charge today
+   * (subscription or pass; not a plan that starts with the free trial).
    */
   offerVariant?: OfferVariant;
+  /**
+   * Whether the experiment assigned `offerVariant` to this account
+   * (`isEnrolledInOfferExperiment`). Written as `metadata.offer_enrolled`
+   * so the webhook tags the sale `unassigned` when it did not, instead of
+   * counting it in an arm.
+   */
+  offerEnrolled?: boolean;
+}
+
+/**
+ * Under the pay button of a Checkout page that starts a free trial: the
+ * terms once more, where the card is entered.
+ */
+export function trialCheckoutMessage(days: number): string {
+  return `Nothing is charged today. Your ${days}-day free trial starts now; cancel before it ends (Settings, then Billing) and you pay nothing.`;
 }
 
 /**
@@ -385,15 +414,26 @@ function successUrl(origin: string, successPath: string | undefined): string {
 export function buildCheckoutSessionParams(
   input: CheckoutSessionInput
 ): Stripe.Checkout.SessionCreateParams {
-  const { plan, priceId, userId, customerId, email, origin, withTrial } = input;
+  const { plan, priceId, userId, customerId, email, origin } = input;
   const nowSeconds = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   const metadata = checkoutMetadata(userId, plan, { source: input.source, entry: input.entry });
   if (input.priceTier && input.priceTier !== 'standard') {
     metadata.price_tier = input.priceTier;
     if (input.country) metadata.country = input.country;
   }
-  if (input.offerVariant) metadata.offer_variant = input.offerVariant;
-  const discounted = !!input.offer && !!input.promotionCodeId;
+  if (input.offerVariant) {
+    metadata.offer_variant = input.offerVariant;
+    if (input.offerEnrolled !== undefined) metadata.offer_enrolled = input.offerEnrolled ? '1' : '0';
+  }
+  // The free trial: monthly and annual only, and never while a Deadline
+  // Pass already defers the first charge (`trialEnd`).
+  const trialDays =
+    isTrialPlan(plan) && !input.trialEnd && Number.isInteger(input.trialDays) && (input.trialDays as number) > 0
+      ? (input.trialDays as number)
+      : 0;
+  if (trialDays > 0) metadata.trial_days = String(trialDays);
+  // One introductory offer per checkout: a trial session takes no discount.
+  const discounted = trialDays === 0 && !!input.offer && !!input.couponId;
   if (discounted) metadata.offer = input.offer!;
   const exportProjectId = isExportPlan(plan) ? input.projectId : undefined;
   if (isExportPlan(plan) && !exportProjectId) {
@@ -424,22 +464,35 @@ export function buildCheckoutSessionParams(
     after_expiration: { recovery: { enabled: true, allow_promotion_codes: true } },
   };
 
-  // The guarantee is about Pro (a subscription or a Deadline Pass); never on
-  // the export unlock, a generation credit or a credit pack.
-  if (input.offerVariant === 'offer_v2' && grantsPro(plan)) {
+  if (trialDays > 0) {
+    // Both arms get the same line: the trial's terms, not the guarantee
+    // (nothing is charged in the week the guarantee covers).
+    params.custom_text = { submit: { message: trialCheckoutMessage(trialDays) } };
+    // No promotion codes on top of a trial.
+    params.allow_promotion_codes = false;
+    // A card is taken up front (Stripe's default, stated so it stays that way).
+    params.payment_method_collection = 'always';
+  } else if (input.offerVariant === 'offer_v2' && grantsPro(plan)) {
+    // The guarantee is about Pro (a subscription or a Deadline Pass); never
+    // on the export unlock, a generation credit or a credit pack.
     params.custom_text = { submit: { message: guaranteeLine() } };
   }
 
   if (discounted) {
     // Stripe refuses `discounts` together with `allow_promotion_codes`
-    // (parameters_exclusive). The recovery session's own promotion code box
-    // goes too: the API reference does not say whether it may be combined
-    // with a prefilled discount, and a refused create would cost the user
-    // the discount (the route retries without it). Recovery stays enabled.
+    // (parameters_exclusive).
     delete params.allow_promotion_codes;
-    params.after_expiration = { recovery: { enabled: true } };
-    params.discounts = [{ promotion_code: input.promotionCodeId! }];
+    params.discounts = [{ coupon: input.couponId! }];
   }
+
+  // A checkout that carries an introductory offer gets no Stripe recovery
+  // link. That link reopens a copy of the expired session for 30 days
+  // without asking this server anything, so the trial (or the first-purchase
+  // discount) could be taken again by someone who has used it since. The
+  // session still expires and still sends checkout.session.expired; its
+  // recovery emails link back into the app, where the offer is decided
+  // again (lib/lifecycle/billing-recovery.ts `introOfferReturnPath`).
+  if (trialDays > 0 || discounted) delete params.after_expiration;
 
   if (customerId) {
     params.customer = customerId;
@@ -452,7 +505,7 @@ export function buildCheckoutSessionParams(
   if (isSubscriptionPlan(plan)) {
     params.subscription_data = { metadata };
     if (input.trialEnd) params.subscription_data.trial_end = input.trialEnd;
-    else if (withTrial) params.subscription_data.trial_period_days = 3;
+    else if (trialDays > 0) params.subscription_data.trial_period_days = trialDays;
   } else {
     if (isPassPlan(plan)) {
       // The pass is already the cheap way in: no promotion codes (a 100%

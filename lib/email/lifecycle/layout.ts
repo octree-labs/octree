@@ -38,7 +38,8 @@ export interface OfferBlock {
   kind: 'offer';
   headline: string;
   detail: string;
-  code: string;
+  /** A promotion code to type at checkout. Absent when the discount is applied for the reader (nothing to type). */
+  code?: string;
 }
 
 /** Label / value rows, e.g. the amount and retry date of a failed payment. */
@@ -182,8 +183,8 @@ export function steps(items: ListBlock['items']): ListBlock {
   return { kind: 'list', style: 'number', items };
 }
 
-export function offer(headline: string, detail: string, code: string): OfferBlock {
-  return { kind: 'offer', headline, detail, code };
+export function offer(headline: string, detail: string, code?: string): OfferBlock {
+  return code ? { kind: 'offer', headline, detail, code } : { kind: 'offer', headline, detail };
 }
 
 export function facts(rows: FactsBlock['rows']): FactsBlock {
@@ -245,8 +246,11 @@ ${block.items
 <tr><td align="center" style="border:2px dashed #9DBDFF;border-radius:12px;background:#F3F7FF;padding:22px 20px;">
 <p style="margin:0;font-size:22px;line-height:1.3;font-weight:700;color:${BRAND};letter-spacing:-0.3px;">${escapeHtml(block.headline)}</p>
 <p style="margin:6px 0 0;font-size:13px;line-height:1.5;color:${MUTED};">${escapeHtml(block.detail)}</p>
-<p style="margin:14px 0 0;"><span style="display:inline-block;font-family:${MONO};font-size:16px;font-weight:700;letter-spacing:2px;color:${INK};background:#ffffff;border:1px solid #d4d4d8;border-radius:6px;padding:7px 16px;">${escapeHtml(block.code)}</span></p>
-</td></tr>
+${
+        block.code
+          ? `<p style="margin:14px 0 0;"><span style="display:inline-block;font-family:${MONO};font-size:16px;font-weight:700;letter-spacing:2px;color:${INK};background:#ffffff;border:1px solid #d4d4d8;border-radius:6px;padding:7px 16px;">${escapeHtml(block.code)}</span></p>\n`
+          : ''
+      }</td></tr>
 </table>`;
     case 'facts':
       return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:4px 0 20px;border:1px solid ${BORDER};border-radius:12px;background:${SURFACE};border-collapse:separate;">
@@ -275,7 +279,7 @@ function renderBlockText(block: EmailBlock): string {
         })
         .join('\n');
     case 'offer':
-      return `${block.headline}. ${block.detail}\nCode: ${block.code}`;
+      return block.code ? `${block.headline}. ${block.detail}\nCode: ${block.code}` : `${block.headline}. ${block.detail}`;
     case 'facts':
       return block.rows.map(([label, value]) => `${label}: ${value}`).join('\n');
   }

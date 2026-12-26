@@ -6,11 +6,10 @@ import { PaywallActions, usePaywallStore } from '@/stores/paywall';
 import { createCheckoutSession } from '@/lib/requests/subscription';
 import { track } from '@/lib/analytics/track';
 
-const offer = vi.hoisted(() => ({ variant: 'offer_v2' as 'offer_v2' | 'control' }));
+const offer = vi.hoisted(() => ({ variant: 'offer_v2' as 'offer_v2' | 'control', enrolled: true }));
 
 vi.mock('@/hooks/use-offer', () => ({
-  useOffer: () => ({ variant: offer.variant }),
-  useCountdown: () => null,
+  useOffer: () => ({ variant: offer.variant, enrolled: offer.enrolled, trial: null }),
 }));
 vi.mock('@/lib/requests/subscription', () => ({
   createCheckoutSession: vi.fn(() => new Promise(() => {})),
@@ -36,6 +35,7 @@ describe('in-product paywall under offer_v2', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     offer.variant = 'offer_v2';
+    offer.enrolled = true;
     reset();
   });
   afterEach(() => cleanup());
@@ -69,6 +69,21 @@ describe('in-product paywall under offer_v2', () => {
     rerender(<PaywallDialog />);
     fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
     expect(usePaywallStore.getState().open).toBe(false);
+  });
+
+  it('a forced offer_v2 still shows the downsell, tagged unassigned so it is counted in neither arm', () => {
+    offer.enrolled = false;
+    PaywallActions.open('export');
+    render(<PaywallDialog />);
+    fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+
+    expect(screen.getByText('Only need Pro for one deadline?')).toBeTruthy();
+    expect(track).toHaveBeenCalledWith('paywall_downsell_shown', {
+      placement: 'dialog',
+      offers: ['pass'],
+      offer_variant: 'unassigned',
+      feature: 'export',
+    });
   });
 
   it('the downsell buys the Deadline Pass', () => {

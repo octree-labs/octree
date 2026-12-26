@@ -4,11 +4,12 @@
  * step and the in-product paywall.
  *
  * Everything here is built from the app's real constants. The value stack
- * lists only features that exist (each line says where), prices come from
- * the visitor's regional catalog (lib/pricing-catalog.ts), and the only
- * deadline is the real one: the first-purchase offer (welcome50) shown for
- * the first OFFER_DEADLINE_HOURS after sign-up, counted from
- * auth.users.created_at. No invented numbers, values or timers.
+ * lists only features that exist (each line says where) and prices come
+ * from the visitor's regional catalog (lib/pricing-catalog.ts). No invented
+ * numbers or values, and no timers: the plan step has no countdown. (Until
+ * 2026-12-26 it counted down a 48-hour first-month discount that /buy and
+ * the checkout route went on giving afterwards; it now offers the free
+ * trial of lib/trial.ts instead, which has no deadline to count.)
  */
 
 import {
@@ -19,6 +20,7 @@ import {
   SUPPORT_EMAIL,
 } from '@/data/constants';
 import type { PricingCatalog } from '@/lib/pricing-catalog';
+import { planHasTrial, trialCta } from '@/lib/plan-copy';
 
 export const OFFER_HEADLINE = 'Finish your paper, thesis or CV in LaTeX before your deadline';
 export const OFFER_SUBHEADLINE = 'The AI writes your LaTeX, fixes the errors and compiles it for you.';
@@ -47,15 +49,54 @@ export function offerValueStack(flags: { compileErrorFix?: boolean } = {}): stri
   ];
 }
 
+/**
+ * The three lines above the plans, in both arms of the plan step. Each fits
+ * one line, so the plans and the button under them stay in view; the full
+ * list (`offerValueStack`) is shown below the button. Same rule as there:
+ * only shipped features.
+ */
+export function offerHighlights(flags: { compileErrorFix?: boolean } = {}): string[] {
+  const compileErrorFix = flags.compileErrorFix ?? COMPILE_ERROR_FIX_ENABLED;
+  return [
+    `${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, written from your prompt`,
+    compileErrorFix ? 'One-click fixes when your document fails to compile' : 'Generate a full first draft from a prompt',
+    'Unlimited PDF and ZIP export',
+  ];
+}
+
+/**
+ * The guarantee (app/refund-policy): a full refund when Octree does not get
+ * the buyer's document compiling within MONEY_BACK_GUARANTEE_DAYS days of
+ * the purchase. It has that one condition, so every place that names the
+ * guarantee states it, the short form included; none of them promises money
+ * back for any reason. The buyer's word is enough: "no proof needed" is
+ * what the policy's earlier "no questions asked" meant, said in a way that
+ * does not read as "for any reason".
+ *
+ * It covers purchases that charge today (the semester plan, the Deadline
+ * Pass, monthly or annual without a trial). A plan that starts with the
+ * free trial is not shown the guarantee: nothing is charged in its first
+ * week, so there would be nothing to refund (`planHasGuarantee`).
+ */
 export const GUARANTEE_TITLE = `${MONEY_BACK_GUARANTEE_DAYS}-day money-back guarantee`;
 
 export function guaranteeText(email: string = SUPPORT_EMAIL, days: number = MONEY_BACK_GUARANTEE_DAYS): string {
-  return `If Octree doesn't get your document compiling within ${days} days, email ${email} for a full refund. No questions asked.`;
+  return `If Octree doesn't get your document compiling within ${days} days of your purchase, email ${email} within those ${days} days for a full refund. No proof needed.`;
 }
 
 /** One line for Stripe Checkout (`custom_text.submit.message`, max 1200 chars) and /success. */
 export function guaranteeLine(email: string = SUPPORT_EMAIL, days: number = MONEY_BACK_GUARANTEE_DAYS): string {
-  return `${days}-day money-back guarantee: if Octree doesn't get your document compiling within ${days} days, email ${email} for a full refund, no questions asked.`;
+  return `${days}-day money-back guarantee: if Octree doesn't get your document compiling within ${days} days of your purchase, email ${email} within those ${days} days for a full refund. No proof needed.`;
+}
+
+/** The short form next to the button; it still carries the condition. */
+export function guaranteeShort(days: number = MONEY_BACK_GUARANTEE_DAYS): string {
+  return `${days}-day guarantee: your document compiles or you get a full refund.`;
+}
+
+/** Whether a plan bought on the offer_v2 paywall carries the guarantee: every plan that charges today. */
+export function planHasGuarantee(plan: OfferPlan, trialDays: number | null | undefined): boolean {
+  return !planHasTrial(plan, trialDays);
 }
 
 /** A real customer quote. Supplied by the owner; none are invented. */
@@ -76,63 +117,64 @@ export type OfferPlan = (typeof OFFER_PLANS)[number];
 export interface OfferPlanCopy {
   id: OfferPlan;
   label: string;
-  /** The big number. */
+  /**
+   * The big number: the amount that is billed, with its period ("$237/yr").
+   * Never a per-month breakdown of a yearly charge; that goes in `detail`.
+   */
   price: string;
-  /** Under it: how it is billed. */
+  /** Under the label: how it is billed, and the trial when there is one. */
   detail: string;
   badge?: string;
   /** The primary button while this plan is selected. */
   cta: string;
 }
 
-/** "$6.58": a yearly price per month, from cents, rounded to the cent. */
+/** "$19.75": a yearly price per month, from cents, rounded to the cent. */
 export function perMonthFromAnnual(annualAmount: number): string {
   return `$${(Math.round(annualAmount * 100) / 1200).toFixed(2)}`;
 }
 
 /**
- * The plan cards at the visitor's price tier. `firstMonth` (the
- * first-purchase offer, still within its deadline) discounts the monthly
- * plan's first payment; it is applied at checkout with the same offer id.
+ * The plan cards at the visitor's price tier. `trialDays` is what the
+ * server granted this user (GET /api/offer): the monthly and annual cards
+ * then say so and their button starts the trial; the semester plan and the
+ * Deadline Pass always charge today.
  */
 export function offerPlanCopy(
   catalog: Pick<PricingCatalog, 'proPlans' | 'deadlinePass'>,
-  firstMonth?: { price: string; percentOff: number } | null
+  options: { trialDays?: number | null } = {}
 ): Record<OfferPlan, OfferPlanCopy> {
   const { monthly, annual, semester } = catalog.proPlans;
   const pass = catalog.deadlinePass;
+  const days = options.trialDays ?? 0;
+  const perMonth = perMonthFromAnnual(annual.amount);
   return {
     annual: {
       id: 'annual',
       label: 'Annual',
-      price: `${perMonthFromAnnual(annual.amount)}/mo`,
-      detail: `billed ${annual.price}/yr. Cancel anytime.`,
+      price: `${annual.price}/yr`,
+      detail: planHasTrial('annual', days)
+        ? `${days} days free, then billed yearly (${perMonth} a month)`
+        : `Billed yearly (${perMonth} a month). Cancel anytime.`,
       badge: annual.badge,
-      cta: `Get Pro for ${annual.price}/yr`,
+      cta: trialCta('annual', days) ?? `Get Pro for ${annual.price}/yr`,
     },
-    monthly: firstMonth
-      ? {
-          id: 'monthly',
-          label: 'Monthly',
-          price: `${firstMonth.price} first month`,
-          detail: `then ${monthly.price}/mo. Cancel anytime.`,
-          badge: `${firstMonth.percentOff}% off`,
-          cta: `Get Pro for ${firstMonth.price}`,
-        }
-      : {
-          id: 'monthly',
-          label: 'Monthly',
-          price: `${monthly.price}/mo`,
-          detail: 'billed monthly. Cancel anytime.',
-          cta: `Get Pro for ${monthly.price}/mo`,
-        },
+    monthly: {
+      id: 'monthly',
+      label: 'Monthly',
+      price: `${monthly.price}/mo`,
+      detail: planHasTrial('monthly', days)
+        ? `${days} days free, then billed monthly`
+        : 'Billed monthly. Cancel anytime.',
+      cta: trialCta('monthly', days) ?? `Get Pro for ${monthly.price}/mo`,
+    },
     semester: {
       id: 'semester',
       label: semester.label,
-      price: semester.price,
-      detail: `${semester.intervalLabel}, for students. Cancel anytime.`,
+      price: `${semester.price}/4 mo`,
+      detail: `For students. ${semester.tagline}.`,
       badge: semester.badge,
-      cta: `Get the Semester pass for ${semester.price}`,
+      cta: `Get Pro for ${semester.price} ${semester.intervalLabel}`,
     },
     deadline_pass: {
       id: 'deadline_pass',
@@ -142,34 +184,6 @@ export function offerPlanCopy(
       cta: `Get ${pass.days} days of Pro for ${pass.price}`,
     },
   };
-}
-
-/** How long after sign-up the first-purchase offer is shown with its countdown. */
-export const OFFER_DEADLINE_HOURS = 48;
-
-/**
- * When the sign-up offer ends: `created_at` + OFFER_DEADLINE_HOURS, or null
- * when that has passed or the sign-up time is unknown (then no offer and no
- * countdown are shown). Eligibility (never bought anything) is decided
- * separately by lib/first-purchase-offer.ts.
- */
-export function offerDeadline(
-  createdAt: string | null | undefined,
-  now: Date = new Date(),
-  hours: number = OFFER_DEADLINE_HOURS
-): Date | null {
-  const created = Date.parse(createdAt ?? '');
-  if (!Number.isFinite(created)) return null;
-  const endsAt = created + hours * 60 * 60 * 1000;
-  return endsAt > now.getTime() ? new Date(endsAt) : null;
-}
-
-/** "47h 59m", "3h 05m", "0h 01m" (never negative; under a minute shows 0h 00m). */
-export function formatCountdown(msLeft: number): string {
-  const totalMinutes = Math.max(0, Math.floor(msLeft / 60_000));
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  return `${hours}h ${String(minutes).padStart(2, '0')}m`;
 }
 
 /** Fewer than this and the proof line is not shown (a small number reads as a weak signal). */
@@ -184,8 +198,20 @@ export function proofLine(count: number | null | undefined): string | null {
 /** GET /api/offer. */
 export interface OfferResponse {
   variant: 'control' | 'offer_v2';
-  /** offer_v2 only: the first-purchase offer while its deadline runs. */
-  deadline?: { offer: 'welcome50'; endsAt: string } | null;
+  /**
+   * Whether the experiment assigned `variant` to this account. False when
+   * it is only the default: an account from before the experiment, a forced
+   * variant (NEXT_PUBLIC_OFFER_V2), or a flag that could not be read.
+   * Analytics tags those `unassigned` (lib/offer-v2/variant.ts
+   * `offerVariantTag`) so they are never counted in an arm. Absent on a
+   * failed request, which reads as false.
+   */
+  enrolled?: boolean;
+  /**
+   * The free trial this user gets on the monthly and annual plans, decided
+   * on the server (lib/trial.ts); null or absent for none. Both arms.
+   */
+  trial?: { days: number } | null;
   /** offer_v2 only: projects created in the last 7 days (cached), or null. */
   proof?: { count: number } | null;
 }

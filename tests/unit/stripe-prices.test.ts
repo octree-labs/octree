@@ -89,18 +89,18 @@ describe('getOrCreatePrice', () => {
       lookup_key: 'octree_semester_pass',
       transfer_lookup_key: true,
       metadata: { octree_plan: 'octree_semester_pass' },
-      product_data: { name: 'Octree Semester Pass', metadata: { octree_plan: 'octree_semester_pass' } },
+      product_data: { name: 'Octree Pro (Semester plan)', metadata: { octree_plan: 'octree_semester_pass' } },
     });
     expect(options).toEqual({ idempotencyKey: 'octree-price-octree_semester_pass-8700-v1' });
   });
 
-  it('creates the credit pack as a one-time $5 price', async () => {
+  it('creates the credit pack as a one-time $15 price', async () => {
     const { client, create } = makeClient();
 
     await getOrCreatePrice(PRICE_LOOKUP_KEYS.credits_100, client);
 
     const [params] = create.mock.calls[0];
-    expect(params.unit_amount).toBe(500);
+    expect(params.unit_amount).toBe(1500);
     expect(params).not.toHaveProperty('recurring');
   });
 
@@ -159,7 +159,7 @@ describe('getOrCreatePrice', () => {
     const list = vi
       .fn()
       .mockResolvedValueOnce({ data: [] })
-      .mockResolvedValueOnce({ data: [{ id: 'price_after_retry', unit_amount: 500 }] });
+      .mockResolvedValueOnce({ data: [{ id: 'price_after_retry', unit_amount: 1500 }] });
     const create = vi.fn().mockRejectedValue(
       Object.assign(new Error('Keys for idempotent requests...'), { type: 'StripeIdempotencyError' })
     );
@@ -179,7 +179,7 @@ describe('getOrCreatePrice', () => {
     await expect(getOrCreatePrice(PRICE_LOOKUP_KEYS.annual, client)).resolves.toBe('price_second_try');
   });
 
-  it('creates the $2.99 one-off generation price (no recurring) on a miss', async () => {
+  it('creates the $8.99 one-off generation price (no recurring) on a miss', async () => {
     const { client, create } = makeClient();
 
     const id = await getOrCreatePrice(PRICE_LOOKUP_KEYS.generate_single, client);
@@ -188,7 +188,7 @@ describe('getOrCreatePrice', () => {
     const [params] = create.mock.calls[0];
     expect(params).toMatchObject({
       currency: 'usd',
-      unit_amount: 299,
+      unit_amount: 899,
       lookup_key: 'octree_generate_single',
       product_data: { name: 'One AI document generation' },
     });

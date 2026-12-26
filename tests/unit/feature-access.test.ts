@@ -185,8 +185,8 @@ describe('toFeatureUsage', () => {
   });
 
   it('carries a known first-purchase offer and drops anything else', () => {
-    expect(toFeatureUsage({ hasSubscription: false, usage, first_purchase_offer: 'welcome50' })).toMatchObject({
-      firstPurchaseOffer: 'welcome50',
+    expect(toFeatureUsage({ hasSubscription: false, usage, first_purchase_offer: 'welcome30' })).toMatchObject({
+      firstPurchaseOffer: 'welcome30',
     });
     expect(
       toFeatureUsage({ hasSubscription: false, usage, first_purchase_offer: 'bogus' as any })

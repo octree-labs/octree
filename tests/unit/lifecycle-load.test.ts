@@ -235,6 +235,7 @@ describe('loadLifecycleRows', () => {
     lifecycle_emails: [],
     credit_purchases: [],
     generation_purchases: [],
+    project_export_unlocks: [],
   });
   const authUsers = [
     { id: 'a', email: 'a@example.com', created_at: '2026-08-01T00:00:00Z' },
@@ -299,6 +300,50 @@ describe('loadLifecycleRows', () => {
     });
   });
 
+  it('carries whether onboarding is finished, and "unknown" for an account without a usage row', async () => {
+    const usage = (user_id: string, onboarding_completed: boolean | null) => ({
+      ...baseTables().user_usage[0],
+      user_id,
+      onboarding_completed,
+    });
+    const db = fakeDb(
+      { ...baseTables(), paywall_hits: [], user_usage: [usage('a', false), usage('b', true), usage('c', null)] },
+      [
+        ...authUsers,
+        { id: 'c', email: 'c@example.com', created_at: '2026-08-01T00:00:00Z' },
+        { id: 'd', email: 'd@example.com', created_at: '2026-08-01T00:00:00Z' },
+      ]
+    );
+    const rows = await loadLifecycleRows(db);
+    expect(rows.users.map((u) => [u.userId, u.onboardingCompleted])).toEqual([
+      // Still on the plan step.
+      ['a', false],
+      ['b', true],
+      // A null flag on an existing row is "not finished".
+      ['c', false],
+      // No row at all: unknown, which plan_step_reminder does not treat as "on the plan step".
+      ['d', null],
+    ]);
+  });
+
+  it('attaches a visit to the onboarding plan step like any other paywall hit', async () => {
+    const db = fakeDb(
+      {
+        ...baseTables(),
+        paywall_hits: [
+          { id: '1', user_id: 'a', feature: 'onboarding', reason: 'onboarding_required', created_at: '2026-10-20T08:00:00+00:00' },
+        ],
+      },
+      authUsers
+    );
+    const rows = await loadLifecycleRows(db, new Date('2026-10-21T14:30:00Z'));
+    expect(rows.users.find((u) => u.userId === 'a')?.lastPaywallHit).toEqual({
+      feature: 'onboarding',
+      reason: 'onboarding_required',
+      createdAt: '2026-10-20T08:00:00+00:00',
+    });
+  });
+
   it('flags users with a credit pack or single generation purchase', async () => {
     const db = fakeDb(
       { ...baseTables(), paywall_hits: [], credit_purchases: [{ user_id: 'a' }], generation_purchases: [{ user_id: 'b' }] },
@@ -310,5 +355,33 @@ describe('loadLifecycleRows', () => {
       ['b', true],
       ['c', false],
     ]);
+  });
+
+  it('flags a bought export unlock as a purchase, and not the free first export', async () => {
+    const db = fakeDb(
+      {
+        ...baseTables(),
+        paywall_hits: [],
+        project_export_unlocks: [
+          { user_id: 'a', stripe_session_id: 'cs_export_1' },
+          { user_id: 'b', stripe_session_id: null },
+        ],
+      },
+      authUsers
+    );
+    const rows = await loadLifecycleRows(db);
+    expect(rows.missingOptionalTables).toEqual([]);
+    expect(rows.users.map((u) => [u.userId, u.hasOneOffPurchase])).toEqual([
+      ['a', true],
+      ['b', false],
+    ]);
+  });
+
+  it('goes on without the export unlock table (migration applied by hand)', async () => {
+    const { project_export_unlocks: _omit, ...tables } = { ...baseTables(), paywall_hits: [] };
+    const rows = await loadLifecycleRows(fakeDb(tables, authUsers));
+    expect(rows.missingTables).toEqual([]);
+    expect(rows.missingOptionalTables).toEqual(['project_export_unlocks']);
+    expect(rows.users.every((u) => u.hasOneOffPurchase === false)).toBe(true);
   });
 });

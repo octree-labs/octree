@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils';
 import { type ProPlanId } from '@/data/constants';
 import { useRegionalPricing } from '@/hooks/use-regional-pricing';
 import { discountedAmount } from '@/lib/checkout-offers';
+import { planHasTrial } from '@/lib/plan-copy';
 import { createCheckoutSession } from '@/lib/requests/subscription';
 import type { CheckoutSource } from '@/lib/analytics/events';
 
@@ -32,6 +33,12 @@ interface PlanPickerProps {
    * The host passes it only while the selected plan is one the offer covers.
    */
   offerPercentOff?: number;
+  /**
+   * Days of free trial the server granted this user (GET /api/offer): the
+   * monthly and annual plans then say so under their price. The price shown
+   * stays the amount billed when the trial ends. Absent or 0 for none.
+   */
+  trialDays?: number | null;
 }
 
 const FIRST_PERIOD: Record<PickerPlan, string> = {
@@ -42,7 +49,7 @@ const FIRST_PERIOD: Record<PickerPlan, string> = {
 
 /**
  * The one place the app shows what it sells: Monthly / Annual toggle, the
- * Semester pass, and the 100-edit credit pack. Used by the paywall dialog,
+ * Semester plan, and the 100-edit credit pack. Used by the paywall dialog,
  * onboarding, /buy, the settings card and the generate preview. Labels and
  * prices come from PRO_PLANS / CREDIT_PACKS in data/constants.ts, at the
  * visitor's regional price tier (hooks/use-regional-pricing.ts).
@@ -61,10 +68,15 @@ export function PlanPicker({
   disabled = false,
   className,
   offerPercentOff,
+  trialDays,
 }: PlanPickerProps) {
   const [isBuyingCredits, setIsBuyingCredits] = useState(false);
   const { proPlans: PRO_PLANS, creditPack: pack } = useRegionalPricing();
   const selected = PRO_PLANS[plan];
+  // "7 days free, then billed monthly. Cancel anytime."
+  const billingNote = planHasTrial(plan, trialDays)
+    ? `${trialDays} days free, then ${selected.billingNote.charAt(0).toLowerCase()}${selected.billingNote.slice(1)}`
+    : selected.billingNote;
 
   const handleBuyCredits = async () => {
     setIsBuyingCredits(true);
@@ -133,7 +145,7 @@ export function PlanPicker({
                 <p className="text-sm text-muted-foreground">{selected.intervalLabel}</p>
               </div>
             )}
-            <p className="text-xs text-muted-foreground">{selected.billingNote}</p>
+            <p className="text-xs text-muted-foreground">{billingNote}</p>
           </div>
 
           <button
@@ -172,7 +184,7 @@ export function PlanPicker({
                 <span className="ml-1.5 text-xs font-normal text-muted-foreground">for students</span>
               </span>
               <span className="block text-xs text-muted-foreground">
-                {PRO_PLANS.semester.tagline}. Cancel anytime.
+                {PRO_PLANS.semester.tagline}.
               </span>
             </span>
             <span className="text-right">

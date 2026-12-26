@@ -35,6 +35,10 @@ const mocks = vi.hoisted(() => {
   const getUserById = vi.fn().mockResolvedValue({ data: { user: { email: 'Pro@Example.com' } }, error: null });
   const invoiceRetrieve = vi.fn();
   const subscriptionsList = vi.fn().mockResolvedValue({ data: [] });
+  // The subscription an `invoice.paid` bills (trial conversion).
+  const subscriptionsRetrieve = vi.fn();
+  // The line item of a completed Checkout Session (plan and price for analytics).
+  const listLineItems = vi.fn().mockResolvedValue({ data: [] });
   const resendSend = vi.fn().mockResolvedValue({ data: { id: 'msg_1' }, error: null });
   // The checkout-recovery cooldown read (delivered recovery emails to the
   // user in the last week): none by default.
@@ -86,6 +90,8 @@ const mocks = vi.hoisted(() => {
     getUserById,
     invoiceRetrieve,
     subscriptionsList,
+    subscriptionsRetrieve,
+    listLineItems,
     resendSend,
     ledgerRecentLimit,
     exportUnlockMaybeSingle,
@@ -97,9 +103,9 @@ const mocks = vi.hoisted(() => {
 vi.mock('stripe', () => ({
   default: class StripeMock {
     webhooks = { constructEvent: mocks.constructEvent };
-    checkout = { sessions: { listLineItems: vi.fn().mockResolvedValue({ data: [] }), list: mocks.sessionsList } };
+    checkout = { sessions: { listLineItems: mocks.listLineItems, list: mocks.sessionsList } };
     invoices = { retrieve: mocks.invoiceRetrieve };
-    subscriptions = { list: mocks.subscriptionsList };
+    subscriptions = { list: mocks.subscriptionsList, retrieve: mocks.subscriptionsRetrieve };
   },
 }));
 
@@ -179,6 +185,15 @@ async function atUnixTime(seconds: number, fn: () => Promise<void>) {
   }
 }
 
+/** `atUnixTime` for a call whose result the test reads. */
+async function atUnixTimeResult<T>(seconds: number, fn: () => Promise<T>): Promise<T> {
+  let result!: T;
+  await atUnixTime(seconds, async () => {
+    result = await fn();
+  });
+  return result;
+}
+
 function subscriptionEvent(type: string, overrides: Record<string, unknown> = {}) {
   return {
     id: 'evt_sub_1',
@@ -221,6 +236,104 @@ function subscriptionUpdate(
 ) {
   const event = subscriptionEvent('customer.subscription.updated', { latest_invoice: 'in_1', ...overrides });
   return { ...event, id, data: { ...event.data, previous_attributes: previous } };
+}
+
+/**
+ * A free trial as Stripe really sends it (read from test mode and a test
+ * clock on 2026-12-26). The checkout that starts it completes `paid` with a
+ * total of 0. When the trial ends the subscription turns `active` at once,
+ * with the first invoice still a draft; `invoice.paid` follows about an hour
+ * later, in the shape of the production endpoint's API version: the
+ * subscription and a copy of its metadata under `parent`, and a line that
+ * bills the period starting at the trial end.
+ */
+const TRIAL_START_AT = 1_798_312_815;
+const TRIAL_END_AT = TRIAL_START_AT + 7 * 86_400;
+const TRIAL_METADATA = {
+  app: 'octree',
+  user_id: 'user-1',
+  plan: 'monthly',
+  trial_days: '7',
+  source: 'onboarding',
+  offer_variant: 'offer_v2',
+  offer_enrolled: '1',
+};
+const MONTHLY_PRICE = {
+  id: 'price_monthly',
+  object: 'price',
+  lookup_key: 'octree_pro_monthly',
+  unit_amount: 2997,
+  currency: 'usd',
+  recurring: { interval: 'month', interval_count: 1 },
+};
+
+function trialCheckoutEvent(overrides: Record<string, unknown> = {}) {
+  return checkoutEvent({
+    id: 'cs_trial_1',
+    payment_status: 'paid',
+    amount_subtotal: 0,
+    amount_total: 0,
+    subscription: 'sub_trial',
+    metadata: TRIAL_METADATA,
+    ...overrides,
+  });
+}
+
+function trialSubscription(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'sub_trial',
+    object: 'subscription',
+    customer: 'cus_1',
+    status: 'active',
+    trial_start: TRIAL_START_AT,
+    trial_end: TRIAL_END_AT,
+    current_period_start: TRIAL_END_AT,
+    current_period_end: TRIAL_END_AT + 31 * 86_400,
+    cancel_at_period_end: false,
+    metadata: TRIAL_METADATA,
+    items: { object: 'list', data: [{ id: 'si_1', object: 'subscription_item', price: MONTHLY_PRICE }] },
+    ...overrides,
+  };
+}
+
+function invoicePaidEvent(overrides: Record<string, unknown> = {}, id = 'evt_invoice_paid_1') {
+  return {
+    id,
+    type: 'invoice.paid',
+    data: {
+      object: {
+        id: 'in_first',
+        object: 'invoice',
+        status: 'paid',
+        billing_reason: 'subscription_cycle',
+        amount_due: 3387,
+        amount_paid: 3387,
+        currency: 'usd',
+        customer: 'cus_1',
+        customer_email: 'buyer@example.com',
+        period_start: TRIAL_START_AT,
+        period_end: TRIAL_END_AT,
+        lines: {
+          object: 'list',
+          data: [
+            {
+              id: 'il_1',
+              object: 'line_item',
+              amount: 2997,
+              metadata: TRIAL_METADATA,
+              period: { start: TRIAL_END_AT, end: TRIAL_END_AT + 31 * 86_400 },
+            },
+          ],
+        },
+        parent: {
+          type: 'subscription_details',
+          quote_details: null,
+          subscription_details: { subscription: 'sub_trial', metadata: TRIAL_METADATA },
+        },
+        ...overrides,
+      },
+    },
+  };
 }
 
 function expiredSessionEvent(overrides: Record<string, unknown> = {}) {
@@ -276,6 +389,8 @@ describe('POST /api/webhooks/stripe', () => {
     mocks.getUserById.mockResolvedValue({ data: { user: { email: 'Pro@Example.com' } }, error: null });
     mocks.invoiceRetrieve.mockResolvedValue(openInvoice());
     mocks.subscriptionsList.mockResolvedValue({ data: [] });
+    mocks.subscriptionsRetrieve.mockResolvedValue(trialSubscription());
+    mocks.listLineItems.mockResolvedValue({ data: [] });
     mocks.resendSend.mockResolvedValue({ data: { id: 'msg_1' }, error: null });
     mocks.exportUnlockMaybeSingle.mockResolvedValue({ data: null, error: null });
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -784,13 +899,333 @@ describe('POST /api/webhooks/stripe', () => {
 
     it.each([
       ['unpaid', { payment_status: 'unpaid' }],
-      ['no_payment_required (trial)', { payment_status: 'no_payment_required' }],
+      ['no_payment_required', { payment_status: 'no_payment_required' }],
     ])('returns 200 without a Purchase when payment_status is %s', async (_label, overrides) => {
       mocks.constructEvent.mockReturnValue(checkoutEvent(overrides));
 
       const res = await POST(makeRequest());
 
       expect(res.status).toBe(200);
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it('a paid subscription checkout captures subscription_started with what Checkout charged', async () => {
+      mocks.listLineItems.mockResolvedValue({ data: [{ price: MONTHLY_PRICE }] });
+      mocks.constructEvent.mockReturnValue(
+        checkoutEvent({ amount_total: 3387, metadata: { app: 'octree', user_id: 'user-1', plan: 'monthly', source: 'buy' } })
+      );
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      await vi.waitFor(() =>
+        expect(mocks.captureServerEvent).toHaveBeenCalledWith('user-1', 'subscription_started', {
+          plan: 'monthly',
+          interval: 'month',
+          amount: 33.87,
+          currency: 'USD',
+          source: 'buy',
+        })
+      );
+      expect(mocks.captureServerEvent).not.toHaveBeenCalledWith('user-1', 'trial_started', expect.anything());
+      expect(mocks.trackRedditConversion).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('checkout.session.completed that starts the free trial', () => {
+    it('captures trial_started, and neither subscription_started nor a Reddit Purchase: nothing was charged', async () => {
+      mocks.listLineItems.mockResolvedValue({ data: [{ price: MONTHLY_PRICE }] });
+      // Stripe reports the session as `paid` with a total of 0.
+      mocks.constructEvent.mockReturnValue(trialCheckoutEvent());
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toEqual({ received: true });
+      await vi.waitFor(() =>
+        expect(mocks.captureServerEvent).toHaveBeenCalledWith('user-1', 'trial_started', {
+          plan: 'monthly',
+          interval: 'month',
+          trial_days: 7,
+          amount: 29.97,
+          currency: 'USD',
+          source: 'onboarding',
+          offer_variant: 'offer_v2',
+        })
+      );
+      expect(mocks.captureServerEvent).not.toHaveBeenCalledWith('user-1', 'subscription_started', expect.anything());
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+      expect(mocks.usageUpdate).not.toHaveBeenCalled();
+    });
+
+    it('is still trial_started if Stripe calls the session no_payment_required', async () => {
+      mocks.constructEvent.mockReturnValue(trialCheckoutEvent({ payment_status: 'no_payment_required' }));
+
+      await POST(makeRequest());
+
+      await vi.waitFor(() =>
+        expect(mocks.captureServerEvent).toHaveBeenCalledWith('user-1', 'trial_started', expect.objectContaining({ trial_days: 7 }))
+      );
+      expect(mocks.captureServerEvent).not.toHaveBeenCalledWith('user-1', 'subscription_started', expect.anything());
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it('a redelivered trial start captures nothing', async () => {
+      mocks.constructEvent.mockReturnValue(trialCheckoutEvent());
+      mocks.eventsInsert.mockResolvedValue({ error: { code: '23505', message: 'duplicate key' } });
+
+      const res = await POST(makeRequest());
+
+      await expect(res.json()).resolves.toEqual({ received: true, duplicate: true });
+      expect(mocks.captureServerEvent).not.toHaveBeenCalled();
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it('a zero-total subscription without the trial (bought during a Deadline Pass) is counted at checkout, as before', async () => {
+      mocks.constructEvent.mockReturnValue(
+        checkoutEvent({ amount_total: 0, metadata: { app: 'octree', user_id: 'user-1', plan: 'monthly' } })
+      );
+
+      await POST(makeRequest());
+
+      await vi.waitFor(() =>
+        expect(mocks.captureServerEvent).toHaveBeenCalledWith(
+          'user-1',
+          'subscription_started',
+          expect.objectContaining({ plan: 'monthly', amount: 0 })
+        )
+      );
+      expect(mocks.captureServerEvent).not.toHaveBeenCalledWith('user-1', 'trial_started', expect.anything());
+      expect(mocks.trackRedditConversion).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('invoice.paid: the first charge of a free trial is the sale', () => {
+    it('captures subscription_started with from_trial and sends one Reddit Purchase', async () => {
+      mocks.constructEvent.mockReturnValue(invoicePaidEvent());
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toEqual({ received: true });
+      expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_trial');
+      expect(mocks.eventsInsert).toHaveBeenCalledWith({ id: 'evt_invoice_paid_1', type: 'invoice.paid' });
+      expect(mocks.captureServerEvent).toHaveBeenCalledTimes(1);
+      expect(mocks.captureServerEvent).toHaveBeenCalledWith('user-1', 'subscription_started', {
+        plan: 'monthly',
+        interval: 'month',
+        amount: 33.87,
+        currency: 'USD',
+        from_trial: true,
+        trial_days: 7,
+        source: 'onboarding',
+        offer_variant: 'offer_v2',
+      });
+      expect(mocks.trackRedditConversion).toHaveBeenCalledTimes(1);
+      expect(mocks.trackRedditConversion).toHaveBeenCalledWith({
+        eventName: 'Purchase',
+        conversionId: 'sub_trial',
+        email: 'buyer@example.com',
+        externalId: 'user-1',
+        value: 33.87,
+        currency: 'USD',
+      });
+      // Billing state is the subscription events' business, not this one's.
+      expect(mocks.usageUpdate).not.toHaveBeenCalled();
+      expect(mocks.usageUpsert).not.toHaveBeenCalled();
+    });
+
+    it('a redelivery counts nothing', async () => {
+      mocks.constructEvent.mockReturnValue(invoicePaidEvent());
+      mocks.eventsInsert.mockResolvedValue({ error: { code: '23505', message: 'duplicate key' } });
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      expect(mocks.captureServerEvent).not.toHaveBeenCalled();
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it('counts a first charge that failed and was paid on a retry, when it is paid', async () => {
+      mocks.subscriptionsRetrieve.mockResolvedValue(trialSubscription({ status: 'past_due' }));
+      mocks.constructEvent.mockReturnValue(invoicePaidEvent());
+
+      await POST(makeRequest());
+
+      expect(mocks.captureServerEvent).toHaveBeenCalledWith(
+        'user-1',
+        'subscription_started',
+        expect.objectContaining({ from_trial: true, amount: 33.87 })
+      );
+      expect(mocks.trackRedditConversion).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores the $0 invoice the trial starts with, without asking Stripe', async () => {
+      mocks.constructEvent.mockReturnValue(
+        invoicePaidEvent({
+          billing_reason: 'subscription_create',
+          amount_due: 0,
+          amount_paid: 0,
+          lines: { object: 'list', data: [{ id: 'il_0', period: { start: TRIAL_START_AT, end: TRIAL_END_AT } }] },
+        })
+      );
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      expect(mocks.subscriptionsRetrieve).not.toHaveBeenCalled();
+      expect(mocks.eventsInsert).not.toHaveBeenCalled();
+      expect(mocks.captureServerEvent).not.toHaveBeenCalled();
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it('ignores every later renewal of the same subscription', async () => {
+      const nextMonth = TRIAL_END_AT + 31 * 86_400;
+      mocks.constructEvent.mockReturnValue(
+        invoicePaidEvent({
+          id: 'in_second',
+          period_start: TRIAL_END_AT,
+          period_end: nextMonth,
+          lines: { object: 'list', data: [{ id: 'il_2', period: { start: nextMonth, end: nextMonth + 30 * 86_400 } }] },
+        })
+      );
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      expect(mocks.eventsInsert).not.toHaveBeenCalled();
+      expect(mocks.captureServerEvent).not.toHaveBeenCalled();
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["another product's subscription", { user_id: 'someone-else', credits: '50' }],
+      ['a subscription with no metadata', {}],
+      ['an Octree subscription that never had the trial', { app: 'octree', user_id: 'user-1', plan: 'annual' }],
+    ])('ignores a paid invoice of %s without asking Stripe', async (_label, metadata) => {
+      mocks.constructEvent.mockReturnValue(
+        invoicePaidEvent({
+          parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_other', metadata } },
+        })
+      );
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toEqual({ received: true });
+      expect(mocks.subscriptionsRetrieve).not.toHaveBeenCalled();
+      expect(mocks.captureServerEvent).not.toHaveBeenCalled();
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it('ignores an invoice that bills no subscription (a one-off invoice)', async () => {
+      mocks.constructEvent.mockReturnValue(invoicePaidEvent({ parent: null }));
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      expect(mocks.subscriptionsRetrieve).not.toHaveBeenCalled();
+      expect(mocks.captureServerEvent).not.toHaveBeenCalled();
+    });
+
+    it('reads the older payload shape too (top-level subscription and subscription_details)', async () => {
+      mocks.constructEvent.mockReturnValue(
+        invoicePaidEvent({ parent: undefined, subscription: 'sub_trial', subscription_details: { metadata: TRIAL_METADATA } })
+      );
+
+      await POST(makeRequest());
+
+      expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_trial');
+      expect(mocks.captureServerEvent).toHaveBeenCalledWith(
+        'user-1',
+        'subscription_started',
+        expect.objectContaining({ from_trial: true })
+      );
+    });
+
+    it('lets the subscription decide when the payload carries no metadata copy', async () => {
+      // No trial on the subscription Stripe returns: not a conversion.
+      mocks.subscriptionsRetrieve.mockResolvedValue(
+        trialSubscription({ trial_end: null, metadata: { app: 'octree', user_id: 'user-1', plan: 'monthly' } })
+      );
+      mocks.constructEvent.mockReturnValue(invoicePaidEvent({ parent: undefined, subscription: 'sub_trial' }));
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_trial');
+      expect(mocks.captureServerEvent).not.toHaveBeenCalled();
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it('returns 200 and counts nothing when Stripe cannot return the subscription', async () => {
+      mocks.subscriptionsRetrieve.mockRejectedValue(new Error('stripe down'));
+      mocks.constructEvent.mockReturnValue(invoicePaidEvent());
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toEqual({ received: true });
+      expect(mocks.eventsInsert).not.toHaveBeenCalled();
+      expect(mocks.captureServerEvent).not.toHaveBeenCalled();
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+    });
+
+    it('returns 200 when the Reddit call throws; the PostHog event was still captured', async () => {
+      mocks.trackRedditConversion.mockRejectedValue(new Error('reddit down'));
+      mocks.constructEvent.mockReturnValue(invoicePaidEvent());
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      expect(mocks.captureServerEvent).toHaveBeenCalledWith('user-1', 'subscription_started', expect.objectContaining({ from_trial: true }));
+    });
+  });
+
+  describe('customer.subscription.updated when a trial ends', () => {
+    // Stripe makes the subscription `active` the moment the trial ends, an
+    // hour before it tries the card, so this is not yet a sale.
+    it('trialing -> active captures no subscription_started and sends no Reddit Purchase', async () => {
+      mocks.usageMaybeSingle.mockResolvedValue({
+        data: { is_pro: true, stripe_subscription_id: 'sub_trial', current_period_start: new Date(TRIAL_START_AT * 1000).toISOString() },
+        error: null,
+      });
+      const event = subscriptionEvent('customer.subscription.updated', trialSubscription({ latest_invoice: 'in_first' }));
+      mocks.constructEvent.mockReturnValue({
+        ...event,
+        id: 'evt_trial_ended',
+        data: {
+          ...event.data,
+          previous_attributes: {
+            status: 'trialing',
+            current_period_start: TRIAL_START_AT,
+            current_period_end: TRIAL_END_AT,
+            latest_invoice: 'in_trial_zero',
+          },
+        },
+      });
+
+      const res = await atUnixTimeResult(TRIAL_END_AT + 300, () => POST(makeRequest()));
+
+      expect(res.status).toBe(200);
+      expect(mocks.captureServerEvent).not.toHaveBeenCalledWith('user-1', 'subscription_started', expect.anything());
+      expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
+      // The subscription itself is still written: the user stays Pro.
+      expect(mocks.usageUpdate).toHaveBeenCalled();
+    });
+
+    it('past_due -> active after a failed first charge is not a second sale either: invoice.paid reports it', async () => {
+      const event = subscriptionEvent('customer.subscription.updated', trialSubscription({ latest_invoice: 'in_first' }));
+      mocks.constructEvent.mockReturnValue({
+        ...event,
+        id: 'evt_recovered',
+        data: { ...event.data, previous_attributes: { status: 'past_due' } },
+      });
+
+      const res = await atUnixTimeResult(TRIAL_END_AT + 9 * 86_400, () => POST(makeRequest()));
+
+      expect(res.status).toBe(200);
+      expect(mocks.captureServerEvent).not.toHaveBeenCalledWith('user-1', 'subscription_started', expect.anything());
       expect(mocks.trackRedditConversion).not.toHaveBeenCalled();
     });
 
@@ -1423,7 +1858,7 @@ describe('POST /api/webhooks/stripe', () => {
   });
 
   it('ignores event types it does not handle', async () => {
-    mocks.constructEvent.mockReturnValue({ id: 'evt_x', type: 'invoice.paid', data: { object: {} } });
+    mocks.constructEvent.mockReturnValue({ id: 'evt_x', type: 'customer.created', data: { object: {} } });
 
     const res = await POST(makeRequest());
 

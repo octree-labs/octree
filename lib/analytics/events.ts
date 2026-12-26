@@ -53,6 +53,9 @@ export const AnalyticsEvents = {
   // Captured by app/api/checkout-session once Stripe has opened the session,
   // so a browser that blocks analytics scripts still counts.
   CHECKOUT_STARTED: 'checkout_started',
+  // A free trial was started at Checkout: a card on file, nothing charged yet.
+  TRIAL_STARTED: 'trial_started',
+  // The first payment of a subscription: at Checkout, or when a trial ends and the card is charged.
   SUBSCRIPTION_STARTED: 'subscription_started',
   SUBSCRIPTION_CANCELED: 'subscription_canceled',
   SUBSCRIPTION_PAST_DUE: 'subscription_past_due',
@@ -75,7 +78,7 @@ export const AnalyticsEvents = {
   CREDITS_PURCHASED: 'credits_purchased',
   GENERATE_ALLOWANCE_USED: 'generate_allowance_used',
   GENERATION_PURCHASED: 'generation_purchased',
-  // A one-off $4.99 export unlock for one project was granted (Stripe webhook).
+  // A one-off export unlock for one project was granted (Stripe webhook).
   EXPORT_UNLOCKED: 'export_unlocked',
   // A Deadline Pass was paid and user_usage.pro_until extended (Stripe webhook or /success).
   PRO_PASS_PURCHASED: 'pro_pass_purchased',
@@ -130,16 +133,25 @@ export type PaywallReason =
 export type PaywallPlacement = 'dialog' | 'onboarding';
 /** What the paywall can sell: the subscription, one generation credit / export, or the Deadline Pass. */
 export type PaywallOffer = 'pro' | 'single' | 'pass';
-/** The `onboarding-offer-v2` PostHog flag variant (lib/offer-v2/variant.ts). */
-export type OfferVariantProperty = 'control' | 'offer_v2';
+/** An arm of the `onboarding-offer-v2` experiment (lib/offer-v2/variant.ts). */
+export type OfferArm = 'control' | 'offer_v2';
+/**
+ * `offer_variant` on an event: the arm, for an account the experiment
+ * assigned; `unassigned` for everyone else (an account from before the
+ * experiment, a forced variant, a flag that could not be read). Those are
+ * shown the control paywall, and until 2026-12-26 their events said
+ * `control`, which put them in the control arm of any comparison by this
+ * property. Compare `control` with `offer_v2` and leave `unassigned` out.
+ */
+export type OfferVariantProperty = OfferArm | 'unassigned';
 /** The save step's offers (lib/stripe-subscription.ts SAVE_ONCE_COUPON_ID, a 1-month pause). */
 export type CancelSaveOffer = 'discount_once' | 'pause_1m';
 /** Recurring plans. `weekly` is retired for new purchases but still appears on legacy subscriptions. */
 export type CheckoutPlan = 'monthly' | 'annual' | 'semester' | 'weekly';
 /**
  * Everything checkout can sell: the recurring plans, the one-time AI edit
- * credit pack, the one-off $2.99 generation credit and the one-off $4.99
- * export unlock for one project.
+ * credit pack, the one-off generation credit and the one-off export unlock
+ * for one project (prices: data/constants.ts).
  */
 export type PurchasePlan =
   | CheckoutPlan
@@ -239,6 +251,7 @@ export type LifecycleEmailTemplate =
   | 'winback'
   | 'pro_inactive'
   | 'warm_lead_offer'
+  | 'plan_step_reminder'
   | 'payment_failed'
   | 'payment_failed_reminder'
   | 'checkout_recovery'
@@ -408,11 +421,13 @@ export interface AnalyticsEventProperties {
     placement?: PaywallPlacement;
     /** `onboarding-offer-v2` variant; absent before the experiment. */
     offer_variant?: OfferVariantProperty;
+    /** Days of free trial this paywall offered (lib/trial.ts); absent when it offered none. */
+    trial_days?: number;
   };
   [AnalyticsEvents.OFFER_VARIANT_ASSIGNED]: {
-    offer_variant: OfferVariantProperty;
+    offer_variant: OfferArm;
     /** PostHog person property, so every event can be split by arm. */
-    $set: { offer_variant: OfferVariantProperty };
+    $set: { offer_variant: OfferArm };
   };
   [AnalyticsEvents.PAYWALL_DOWNSELL_SHOWN]: {
     placement: PaywallPlacement;
@@ -431,7 +446,10 @@ export interface AnalyticsEventProperties {
     plan: PurchasePlan;
     source: CheckoutSource | 'unknown';
     entry?: GenerateEntry;
+    /** The session starts with the free trial (granted by the server, lib/trial.ts). */
     with_trial: boolean;
+    /** Its length in days, when `with_trial`. */
+    trial_days?: number;
     mode: 'subscription' | 'payment';
     /** Stripe price lookup_key (lib/stripe-prices.ts). */
     price_lookup_key: string;
@@ -463,9 +481,38 @@ export interface AnalyticsEventProperties {
   /** The past-due banner's "Update card" was clicked (opens the billing portal). */
   [AnalyticsEvents.DUNNING_BANNER_CLICKED]: { location: 'dashboard' | 'editor' };
 
+  /**
+   * A Checkout Session completed with a free trial: the subscription is
+   * `trialing`, a card is on file and nothing was charged. The sale is
+   * `subscription_started` with `from_trial`, when the first invoice after
+   * the trial is paid; a trial that is cancelled, or whose card declines
+   * and is never recovered, does not get one.
+   */
+  [AnalyticsEvents.TRIAL_STARTED]: {
+    plan: CheckoutPlan | 'unknown';
+    interval: 'month' | 'week' | 'year' | 'day' | 'unknown';
+    trial_days: number;
+    /** The plan's price before tax: what is charged when the trial ends. */
+    amount: number | null;
+    currency: string | null;
+    source?: CheckoutSource;
+    entry?: GenerateEntry;
+    offer_variant?: OfferVariantProperty;
+  };
+  /**
+   * The first payment of a subscription (the "paid" funnel step). Captured
+   * when a Checkout Session completes paid, or, for a subscription that
+   * began with the free trial, when its first invoice after the trial is
+   * paid (`from_trial`, on Stripe's `invoice.paid`).
+   *
+   * A subscription bought while a Deadline Pass is running is captured at
+   * checkout with `amount: 0`: Stripe reports that session as paid, and
+   * the first charge, when the pass ends, sends nothing more.
+   */
   [AnalyticsEvents.SUBSCRIPTION_STARTED]: {
     plan: CheckoutPlan | 'unknown';
     interval: 'month' | 'week' | 'year' | 'day' | 'unknown';
+    /** What was charged, tax included: the Checkout total; for `from_trial`, the first invoice. */
     amount: number | null;
     currency: string | null;
     /** Which button started the checkout (Checkout Session metadata). */
@@ -474,6 +521,12 @@ export interface AnalyticsEventProperties {
     entry?: GenerateEntry;
     /** `onboarding-offer-v2` variant at checkout (Checkout Session metadata). */
     offer_variant?: OfferVariantProperty;
+    /**
+     * The first charge came at the end of the plan step's free trial;
+     * `trial_days` is its length.
+     */
+    from_trial?: boolean;
+    trial_days?: number;
   };
   [AnalyticsEvents.SUBSCRIPTION_CANCELED]: {
     /** `at_period_end`: user turned off renewal; `deleted`: Stripe ended it. */
@@ -548,7 +601,11 @@ export interface AnalyticsEventProperties {
     amount: number | null;
     currency: string | null;
     mode: 'subscription' | 'payment' | 'setup';
-    /** Whether Stripe issued a recovery URL for it. */
+    /**
+     * Whether a recovery email can follow: Stripe issued a recovery URL for
+     * it, or it carried an introductory offer (free trial, first-purchase
+     * discount), whose emails link back into the app.
+     */
     recoverable: boolean;
   };
   /**

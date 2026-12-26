@@ -484,8 +484,9 @@ export interface AnalyticsEventProperties {
   /**
    * A Checkout Session completed with a free trial: the subscription is
    * `trialing`, a card is on file and nothing was charged. The sale is
-   * `subscription_started` with `from_trial`, when the trial ends and the
-   * card is charged; a trial cancelled before then never gets one.
+   * `subscription_started` with `from_trial`, when the first invoice after
+   * the trial is paid; a trial that is cancelled, or whose card declines
+   * and is never recovered, does not get one.
    */
   [AnalyticsEvents.TRIAL_STARTED]: {
     plan: CheckoutPlan | 'unknown';
@@ -501,13 +502,17 @@ export interface AnalyticsEventProperties {
   /**
    * The first payment of a subscription (the "paid" funnel step). Captured
    * when a Checkout Session completes paid, or, for a subscription that
-   * began with a trial period, when that period ends and the card is
-   * charged (`from_trial`).
+   * began with the free trial, when its first invoice after the trial is
+   * paid (`from_trial`, on Stripe's `invoice.paid`).
+   *
+   * A subscription bought while a Deadline Pass is running is captured at
+   * checkout with `amount: 0`: Stripe reports that session as paid, and
+   * the first charge, when the pass ends, sends nothing more.
    */
   [AnalyticsEvents.SUBSCRIPTION_STARTED]: {
     plan: CheckoutPlan | 'unknown';
     interval: 'month' | 'week' | 'year' | 'day' | 'unknown';
-    /** What Checkout charged; for `from_trial`, the plan's price before tax. */
+    /** What was charged, tax included: the Checkout total; for `from_trial`, the first invoice. */
     amount: number | null;
     currency: string | null;
     /** Which button started the checkout (Checkout Session metadata). */
@@ -517,9 +522,8 @@ export interface AnalyticsEventProperties {
     /** `onboarding-offer-v2` variant at checkout (Checkout Session metadata). */
     offer_variant?: OfferVariantProperty;
     /**
-     * The first charge came at the end of a trial period: the free trial of
-     * the plan step (then `trial_days` is set), or a subscription bought
-     * while a Deadline Pass was running, which bills when the pass ends.
+     * The first charge came at the end of the plan step's free trial;
+     * `trial_days` is its length.
      */
     from_trial?: boolean;
     trial_days?: number;

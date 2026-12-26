@@ -15,10 +15,9 @@ import {
 import { OCTREE_STRIPE_APP, isSubscriptionPlan, isPurchasePlan, isProjectId } from '@/lib/checkout-plans';
 import { STRIPE_PRICE_IDS } from '@/lib/stripe-config';
 import { PRICE_LOOKUP_KEYS, PRICE_METADATA_KEY, isPriceLookupKey } from '@/lib/stripe-prices';
-import { baseLookupKey } from '@/lib/regional-pricing';
+import { baseLookupKey, formatUsd } from '@/lib/regional-pricing';
 import { isMissingExportUnlockSchema } from '@/lib/export-unlock';
 import { UNASSIGNED_OFFER_VARIANT, isOfferVariant, type OfferVariant, type OfferVariantTag } from '@/lib/offer-v2/variant';
-import { subscriptionPeriodIso } from '@/lib/stripe-subscription';
 
 /** One server-side analytics event with its typed properties. */
 export type ServerAnalyticsEvent = {
@@ -161,20 +160,44 @@ export async function describeCheckoutSessionPlan(
 }
 
 /**
+ * Whether a completed Checkout Session started the free trial and charged
+ * nothing: a subscription session the route tagged `metadata.trial_days`
+ * (lib/checkout-plans.ts) whose total is zero.
+ *
+ * The payment status cannot tell a trial start from a purchase: Stripe
+ * reports a completed trial session as `payment_status: 'paid'` (the $0
+ * trial invoice counts as paid) with `amount_total: 0`. Checked against
+ * Stripe in test mode on 2026-12-26; the API reference says the same.
+ * `no_payment_required` is accepted too, in case that ever changes.
+ *
+ * False for a subscription bought during a Deadline Pass: its first charge
+ * is only deferred (`trial_end`), it carries no `trial_days`, and it is
+ * counted as a purchase at checkout, as it always was.
+ */
+export function isTrialStartSession(
+  session: Pick<Stripe.Checkout.Session, 'mode' | 'payment_status' | 'metadata' | 'amount_total'>
+): boolean {
+  return (
+    session.mode === 'subscription' &&
+    session.payment_status !== 'unpaid' &&
+    trialDaysFromMetadata(session.metadata) > 0 &&
+    (session.amount_total ?? 0) === 0
+  );
+}
+
+/**
  * The `trial_started` properties for a Checkout Session that completed with
- * the free trial (`metadata.trial_days`, nothing charged), or null for any
- * other session: a paid one, or a subscription bought during a Deadline
- * Pass, whose first charge is only deferred. `amount` is the plan's price,
- * not the session total (which is 0).
+ * the free trial (`isTrialStartSession`), or null for any other session: a
+ * paid one, or a subscription bought during a Deadline Pass, whose first
+ * charge is only deferred. `amount` is the plan's price, not the session
+ * total (which is 0).
  */
 export async function describeCheckoutSessionTrial(
   stripe: Pick<Stripe, 'checkout'>,
   session: Stripe.Checkout.Session
 ): Promise<AnalyticsEventProperties['trial_started'] | null> {
+  if (!isTrialStartSession(session)) return null;
   const trialDays = trialDaysFromMetadata(session.metadata);
-  if (session.mode !== 'subscription' || session.payment_status !== 'no_payment_required' || trialDays === 0) {
-    return null;
-  }
   const price = await checkoutSessionPrice(stripe, session);
   return {
     plan: planOf(price, session.metadata),
@@ -187,53 +210,121 @@ export async function describeCheckoutSessionTrial(
   };
 }
 
+/**
+ * The free trial a completed session started (lib/trial.ts), for the
+ * /success page, or null: when it ends, which is the first charge, and what
+ * the plan costs from then on. Read from the session itself (expanded with
+ * its `subscription` and `line_items`), so the page states what Stripe will
+ * do, not what the catalog says today. A trial since cancelled or already
+ * converted is not "started": the page falls back to its ordinary copy.
+ */
+export function trialStartedBySession(
+  session: Stripe.Checkout.Session
+): { days: number; endIso: string; charge: string | null } | null {
+  // Not by payment status: Stripe reports a trial start as `paid`.
+  if (!isTrialStartSession(session)) return null;
+  const subscription = session.subscription;
+  if (!subscription || typeof subscription === 'string') return null;
+  if (subscription.status !== 'trialing' || typeof subscription.trial_end !== 'number') return null;
+  return {
+    days: trialDaysFromMetadata(session.metadata),
+    endIso: new Date(subscription.trial_end * 1000).toISOString(),
+    charge: recurringCharge(session.line_items?.data[0]?.price),
+  };
+}
+
+/** "$29.97 a month", "$237 a year", "$87 every 4 months" (before tax); null when the price is not a known USD recurring one. */
+function recurringCharge(price: Stripe.Price | null | undefined): string | null {
+  const recurring = price?.recurring;
+  if (!price || !recurring || typeof price.unit_amount !== 'number' || price.currency !== 'usd') return null;
+  const count = recurring.interval_count ?? 1;
+  const period = count === 1 ? `a ${recurring.interval}` : `every ${count} ${recurring.interval}s`;
+  return `${formatUsd(price.unit_amount)} ${period}`;
+}
+
 /** How far a trial end and the start of the first paid period may differ and still be the same moment. */
 const TRIAL_END_TOLERANCE_SECONDS = 60 * 60;
 
 /**
- * The `subscription_started` properties for the first charge of a
- * subscription that began with a trial period, or null for any other event.
- * Pure: everything is read from the `customer.subscription.updated` payload.
- *
- * Two transitions are a first charge:
- * - `trialing` -> `active`: the trial ended and the card was charged;
- * - `past_due` / `unpaid` -> `active` while the current billing period is
- *   still the one that began when the trial ended: the first charge failed
- *   and a retry went through.
- *
- * A trial that is cancelled ends in `customer.subscription.deleted` and
- * never gets here. `amount` is the plan's price before tax (the invoice is
- * not in the payload).
+ * The subscription an invoice bills, and the copy of that subscription's
+ * metadata Stripe keeps on the invoice. Both payload shapes are read:
+ * `parent.subscription_details` (API 2025-03-31 and later, which the
+ * production endpoint is pinned to) and the older top-level `subscription` /
+ * `subscription_details`, which the SDK types still describe.
  */
-export function trialConversionFromEvent(event: {
-  type: string;
-  data: {
-    object: Stripe.Subscription;
-    previous_attributes?: Partial<Stripe.Subscription> | null;
-  };
-}): AnalyticsEventProperties['subscription_started'] | null {
-  if (event.type !== 'customer.subscription.updated') return null;
-  const subscription = event.data.object;
-  const previous = event.data.previous_attributes?.status;
-  if (subscription.status !== 'active' || typeof previous !== 'string') return null;
+export function invoiceSubscription(invoice: object): { id: string | null; metadata: Stripe.Metadata | null } {
+  const raw = invoice as any;
+  const details = raw?.parent?.subscription_details ?? null;
+  const ref = details?.subscription ?? raw?.subscription ?? null;
+  const id = typeof ref === 'string' ? ref : typeof ref?.id === 'string' ? ref.id : null;
+  return { id, metadata: details?.metadata ?? raw?.subscription_details?.metadata ?? null };
+}
 
-  let firstCharge = previous === 'trialing';
-  if (!firstCharge && DELINQUENT_STATUSES.has(previous) && typeof subscription.trial_end === 'number') {
-    const periodStart = Date.parse(subscriptionPeriodIso(subscription).start ?? '') / 1000;
-    firstCharge =
-      Number.isFinite(periodStart) && Math.abs(periodStart - subscription.trial_end) <= TRIAL_END_TOLERANCE_SECONDS;
-  }
-  if (!firstCharge) return null;
+/**
+ * The subscription to look up for a paid invoice that could be the first
+ * charge of a free trial, or null when the payload already rules that out:
+ * nothing was paid (the $0 invoice a trial starts with is `paid` too), the
+ * invoice bills no subscription, or Stripe's copy of the subscription
+ * metadata shows no Octree trial. Every other product's invoice on the
+ * shared account stops here, without a call to Stripe.
+ */
+export function trialConversionCandidate(invoice: Pick<Stripe.Invoice, 'amount_paid'>): string | null {
+  if (!((invoice.amount_paid ?? 0) > 0)) return null;
+  const { id, metadata } = invoiceSubscription(invoice);
+  if (!id) return null;
+  if (metadata && (trialDaysFromMetadata(metadata) === 0 || !isOctreeSubscription({ metadata }))) return null;
+  return id;
+}
+
+/**
+ * The `subscription_started` properties for the paid invoice that is the
+ * first charge of a free trial, or null for any other invoice. Pure: the
+ * invoice is the `invoice.paid` payload, the subscription the one it bills.
+ *
+ * The sale is the invoice being paid, not the subscription turning
+ * `active`. When a trial ends Stripe makes the subscription `active` at
+ * once, with the first invoice still a draft, and charges the card about an
+ * hour later: a card that declines then moves it to `past_due`. So the
+ * status says a trial was not cancelled, never that it was paid for.
+ * (Replayed with a Stripe test clock on 2026-12-26.)
+ *
+ * It is the first charge when money was paid and the invoice bills the
+ * period that begins where the trial ended; every later renewal bills a
+ * later period. A first charge that failed and was paid on a retry is the
+ * same invoice, counted when it is paid. Only for a subscription the
+ * checkout tagged `metadata.trial_days`: that checkout sent `trial_started`
+ * and no `subscription_started` (`isTrialStartSession`). A subscription
+ * bought during a Deadline Pass also bills from a `trial_end`, but it was
+ * counted at checkout, so its first charge is not counted again.
+ *
+ * `amount` is what was paid, tax included, like the Checkout total of a
+ * subscription that started paid.
+ */
+export function trialConversionFromInvoice(
+  invoice: Pick<Stripe.Invoice, 'amount_paid' | 'currency' | 'lines'>,
+  subscription: Pick<Stripe.Subscription, 'metadata' | 'trial_end' | 'items'>
+): AnalyticsEventProperties['subscription_started'] | null {
+  const amountPaid = invoice.amount_paid ?? 0;
+  const trialDays = trialDaysFromMetadata(subscription.metadata);
+  const trialEnd = subscription.trial_end;
+  if (!(amountPaid > 0) || trialDays === 0 || typeof trialEnd !== 'number') return null;
+  if (!isOctreeSubscription(subscription)) return null;
+
+  const billsFirstPaidPeriod = (invoice.lines?.data ?? []).some(
+    (line) =>
+      typeof line.period?.start === 'number' &&
+      Math.abs(line.period.start - trialEnd) <= TRIAL_END_TOLERANCE_SECONDS
+  );
+  if (!billsFirstPaidPeriod) return null;
 
   const price = subscription.items?.data?.[0]?.price;
-  const trialDays = trialDaysFromMetadata(subscription.metadata);
   return {
     plan: planOf(price, subscription.metadata),
     interval: intervalFromPrice(price),
-    amount: typeof price?.unit_amount === 'number' ? price.unit_amount / 100 : null,
-    currency: price?.currency ? price.currency.toUpperCase() : null,
+    amount: amountPaid / 100,
+    currency: invoice.currency ? invoice.currency.toUpperCase() : null,
     from_trial: true,
-    ...(trialDays > 0 ? { trial_days: trialDays } : {}),
+    trial_days: trialDays,
     ...checkoutAttributionFromMetadata(subscription.metadata),
     ...offerVariantFromMetadata(subscription.metadata),
   };
@@ -441,13 +532,15 @@ export async function grantGenerationCredits(
 /**
  * Sends the Reddit `Purchase` conversion for a paid Checkout Session.
  * The session id is the conversion id, so Reddit also dedupes on its side.
- * Returns false when the session is not a paid one (`unpaid`, or
- * `no_payment_required` for a trial that has not charged yet).
+ * Returns false when the session is not a paid one: `unpaid`, or one that
+ * started the free trial and charged nothing (`isTrialStartSession`; Stripe
+ * calls that `paid` too). A trial's purchase is sent when it converts
+ * (`trackPurchaseFromTrialConversion`).
  */
 export async function trackPurchaseFromCheckoutSession(
   session: Stripe.Checkout.Session
 ): Promise<boolean> {
-  if (session.payment_status !== 'paid') return false;
+  if (session.payment_status !== 'paid' || isTrialStartSession(session)) return false;
 
   const email =
     session.customer_details?.email ?? session.customer_email ?? undefined;
@@ -470,17 +563,19 @@ export async function trackPurchaseFromCheckoutSession(
 
 /**
  * The Reddit `Purchase` conversion for a trial that turned into a paid
- * subscription (`trialConversionFromEvent`): the checkout that started it
+ * subscription (`trialConversionFromInvoice`): the checkout that started it
  * sent none, because nothing was charged. The subscription id is the
  * conversion id, so one subscription is one purchase.
  */
 export async function trackPurchaseFromTrialConversion(
+  invoice: Pick<Stripe.Invoice, 'customer_email'>,
   subscription: Pick<Stripe.Subscription, 'id' | 'metadata'>,
   conversion: Pick<AnalyticsEventProperties['subscription_started'], 'amount' | 'currency'>
 ): Promise<void> {
   await trackRedditConversion({
     eventName: 'Purchase',
     conversionId: subscription.id,
+    email: invoice.customer_email ?? undefined,
     externalId: subscription.metadata?.user_id || undefined,
     value: conversion.amount ?? undefined,
     currency: conversion.currency ?? undefined,

@@ -19,12 +19,14 @@ import {
   grantProPass,
   isOctreeCheckoutSession,
   isOctreeSubscription,
+  isTrialStartSession,
   recordStripeEvent,
   revokeProPassForPaymentIntent,
   subscriptionLifecycleEvents,
   trackPurchaseFromCheckoutSession,
   trackPurchaseFromTrialConversion,
-  trialConversionFromEvent,
+  trialConversionCandidate,
+  trialConversionFromInvoice,
 } from '@/lib/stripe-webhook';
 import { AnalyticsEvents, type PurchasePlan } from '@/lib/analytics/events';
 import { isPurchasePlan } from '@/lib/checkout-plans';
@@ -224,11 +226,18 @@ export async function POST(request: Request) {
         // PostHog `subscription_started` (the "paid" funnel step), or
         // `trial_started` for a session that completed with the free trial
         // and charged nothing: its `subscription_started` comes when the
-        // trial ends and the card is charged (customer.subscription.updated
-        // below). Analytics can never fail the webhook.
+        // first invoice after the trial is paid (`invoice.paid` below). The
+        // trial is checked first: Stripe reports a trial start as `paid` as
+        // well (`isTrialStartSession`). Analytics can never fail the
+        // webhook.
         try {
           const userId = session.metadata?.user_id;
-          if (userId && session.payment_status === 'paid') {
+          if (userId && isTrialStartSession(session)) {
+            afterResponse(async () => {
+              const trial = await describeCheckoutSessionTrial(stripe, session);
+              if (trial) await captureServerEvent(userId, AnalyticsEvents.TRIAL_STARTED, trial);
+            });
+          } else if (userId && session.payment_status === 'paid') {
             afterResponse(async () =>
               captureServerEvent(
                 userId,
@@ -236,11 +245,6 @@ export async function POST(request: Request) {
                 await describeCheckoutSessionPlan(stripe, session)
               )
             );
-          } else if (userId && session.payment_status === 'no_payment_required') {
-            afterResponse(async () => {
-              const trial = await describeCheckoutSessionTrial(stripe, session);
-              if (trial) await captureServerEvent(userId, AnalyticsEvents.TRIAL_STARTED, trial);
-            });
           }
         } catch (error) {
           console.error('PostHog subscription_started failed:', error);
@@ -375,20 +379,6 @@ export async function POST(request: Request) {
           console.error('PostHog subscription lifecycle event failed:', error);
         }
 
-        // A trial that ended in its first charge is the sale: the checkout
-        // that started it was not `paid`, so `subscription_started` and the
-        // Reddit `Purchase` are sent here instead. Once per event (the
-        // idempotency log), so a redelivery does not count the sale twice.
-        try {
-          const conversion = trialConversionFromEvent(event as any);
-          if (conversion && (await recordStripeEvent(supabase, event))) {
-            captureServerEventAfterResponse(userId, AnalyticsEvents.SUBSCRIPTION_STARTED, conversion);
-            await trackPurchaseFromTrialConversion(subscription, conversion);
-          }
-        } catch (error) {
-          console.error('Trial conversion tracking failed:', error);
-        }
-
         // Dunning: the first update that moves the subscription into
         // past_due / unpaid sends the payment_failed notice for its latest
         // invoice. The ledger (user, template, invoice id) makes a
@@ -417,6 +407,35 @@ export async function POST(request: Request) {
           }
         }
         break;
+      case 'invoice.paid': {
+        // The first charge of a free trial is the sale: the checkout that
+        // started the trial charged nothing, so `subscription_started` and
+        // the Reddit `Purchase` are sent here, when the money arrives
+        // (`trialConversionFromInvoice`). Every other paid invoice, ours or
+        // another product's, is acknowledged and ignored. Once per event
+        // (the idempotency log), so a redelivery does not count the sale
+        // twice; analytics can never fail the webhook.
+        //
+        // The Stripe endpoint must be subscribed to `invoice.paid`: without
+        // it no trial is ever reported as paid.
+        try {
+          const invoice = event.data.object as Stripe.Invoice;
+          const subscriptionId = trialConversionCandidate(invoice);
+          if (subscriptionId) {
+            const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+            const conversion = trialConversionFromInvoice(invoice, subscription);
+            const userId = subscription.metadata?.user_id;
+            if (conversion && userId && (await recordStripeEvent(supabase, event))) {
+              captureServerEventAfterResponse(userId, AnalyticsEvents.SUBSCRIPTION_STARTED, conversion);
+              await trackPurchaseFromTrialConversion(invoice, subscription, conversion);
+            }
+          }
+        } catch (error) {
+          console.error('Trial conversion tracking failed:', error);
+          captureServerExceptionAfterResponse(error, { route: 'api/webhooks/stripe', extra: { step: 'trial_conversion' } });
+        }
+        break;
+      }
       case 'charge.refunded':
       case 'charge.dispute.created': {
         // A Deadline Pass that is fully refunded, or disputed, is taken back

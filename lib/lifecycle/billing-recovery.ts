@@ -20,18 +20,33 @@
  *                             and that invoice is still open. Same key, so
  *                             at most one reminder per invoice.
  *   checkout_recovery         at once, from the webhook, when a Checkout
- *                             Session expires with a recovery URL and the
- *                             user has no live subscription. Key: the
+ *                             Session expires with a way back (below) and
+ *                             the user has no live subscription. Key: the
  *                             session id.
  *   checkout_recovery_offer   by the cron, 48h later, if the user still has
  *                             no subscription; carries the save coupon's
  *                             promotion code when one exists. Subscription
  *                             carts only: the coupon is `repeating` and does
- *                             not apply to a one-off payment.
+ *                             not apply to a one-off payment. A cart that
+ *                             already carries an introductory offer (a free
+ *                             trial, or the first-purchase discount) gets
+ *                             the plain last note instead: one introductory
+ *                             offer is all a checkout gets.
+ *
+ * The way back is Stripe's recovery URL, which reopens a copy of the
+ * expired session, for every cart but one with an introductory offer. That
+ * copy is made without asking this server anything, for 30 days, so a cart
+ * with a free trial or the first-purchase discount has no recovery URL
+ * (lib/checkout-plans.ts) and its emails link into the app instead
+ * (`introOfferReturnPath`): the plan step and the checkout route decide
+ * there, again, whether the offer is still the reader's. Such a cart is
+ * only chased while it is (lib/lifecycle/billing-send.ts), so no email
+ * promises a trial or a discount the page then withholds.
  */
 import type Stripe from 'stripe';
 
 import type { BillingRecoveryTemplate } from '@/lib/email/lifecycle';
+import { isCheckoutOfferId } from '@/lib/checkout-offers';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -130,6 +145,16 @@ export interface AbandonedCheckout {
   recoveryUrl: string | null;
   /** Unix seconds; the recovery URL stops working after this. */
   recoveryExpiresAt: number | null;
+  /** Days of free trial the session carried (`metadata.trial_days`, lib/checkout-plans.ts); 0 for none. */
+  trialDays: number;
+  /** The first-purchase discount the session carried (`metadata.offer`, lib/checkout-offers.ts); null for none. */
+  offer: string | null;
+}
+
+/** `metadata.trial_days` as a whole number of days; 0 for none. */
+export function checkoutTrialDays(value: unknown): number {
+  const days = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
+  return Number.isInteger(days) && days > 0 ? days : 0;
 }
 
 export type ExpiredSessionLike = Pick<Stripe.Checkout.Session, 'id' | 'mode'> &
@@ -151,7 +176,22 @@ export function describeAbandonedCheckout(session: ExpiredSessionLike): Abandone
     customerId: typeof customer === 'string' ? customer : customer?.id ?? null,
     recoveryUrl: recovery?.url ?? null,
     recoveryExpiresAt: typeof recovery?.expires_at === 'number' ? recovery.expires_at : null,
+    trialDays: checkoutTrialDays(session.metadata?.trial_days),
+    offer: session.metadata?.offer || null,
   };
+}
+
+/**
+ * Where the recovery emails send the reader of a cart that carried an
+ * introductory offer, as an in-app path: the onboarding plan step for a
+ * free trial (the only page that starts one), /buy with the offer for the
+ * first-purchase discount. Null for every other cart, which uses Stripe's
+ * recovery URL.
+ */
+export function introOfferReturnPath(checkout: Pick<AbandonedCheckout, 'trialDays' | 'offer'>): string | null {
+  if (checkout.trialDays > 0) return '/onboarding';
+  if (isCheckoutOfferId(checkout.offer)) return `/buy?offer=${checkout.offer}`;
+  return null;
 }
 
 /** What the `checkout_recovery` ledger row stores for the offer email. */
@@ -162,8 +202,14 @@ export interface CheckoutRecoveryPayload extends Record<string, unknown> {
   amount_cents: number | null;
   currency: string | null;
   customer_id: string | null;
+  /** The link the email carried: Stripe's recovery URL, or the in-app page for a cart with an introductory offer. */
   recovery_url: string;
+  /** When Stripe's recovery URL stops working; null for an in-app link, which does not expire. */
   recovery_expires_at: number | null;
+  /** Absent on rows from before 2026-12-26: those carts had no trial. */
+  trial_days?: number;
+  /** Absent on rows from before 2026-12-26 (their discount was not recorded here). */
+  offer?: string | null;
 }
 
 /**

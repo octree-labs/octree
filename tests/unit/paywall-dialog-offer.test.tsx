@@ -6,6 +6,7 @@ import { PaywallActions, usePaywallStore } from '@/stores/paywall';
 import { isExportUnlocked, useProjectStore } from '@/stores/project';
 import { createCheckoutSession } from '@/lib/requests/subscription';
 import { track } from '@/lib/analytics/track';
+import { CREDIT_PACKS, PRO_MONTHLY_EDIT_LIMIT, PRO_PLANS } from '@/data/constants';
 
 vi.mock('@/lib/requests/subscription', () => ({
   createCheckoutSession: vi.fn(() => new Promise(() => {})),
@@ -20,11 +21,13 @@ vi.mock('@/lib/analytics/track', () => ({
 }));
 
 /**
- * Every paywall variant, as an ineligible user sees it. The snapshots in
- * __snapshots__/paywall-dialog-offer.test.tsx.snap were written from the
- * dialog BEFORE the first-purchase offer existed (main at c0d0321), so a
- * pass means the dialog without the offer is byte-for-byte unchanged
- * (Radix/useId ids renumbered by `stableIds`).
+ * Every paywall variant, as a user without the first-purchase offer sees it
+ * (Radix/useId ids renumbered by `stableIds`). The snapshots in
+ * __snapshots__/paywall-dialog-offer.test.tsx.snap pin the whole dialog, so
+ * any change to it shows up here and has to be accepted on purpose. They
+ * were last rewritten on 2026-12-26: the charge line above the button, the
+ * legal links, the semester plan's name and "renews" wording, and the
+ * one-off prices (credit pack, single generation, export unlock).
  */
 const VARIANTS = [
   ['export', () => PaywallActions.open('export')],
@@ -53,7 +56,7 @@ function resetStore() {
   usePaywallStore.setState({ open: false, feature: null, reason: null, offers: ['pro'], firstPurchaseOffer: null, context: null, offerVariant: null });
 }
 
-describe('PaywallDialog without a first-purchase offer (unchanged)', () => {
+describe('PaywallDialog without a first-purchase offer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetStore();
@@ -61,19 +64,78 @@ describe('PaywallDialog without a first-purchase offer (unchanged)', () => {
   afterEach(() => cleanup());
 
   for (const [name, open] of VARIANTS) {
-    it(`renders ${name} exactly as before`, () => {
+    it(`renders ${name} as pinned`, () => {
       open();
       render(<PaywallDialog />);
       expect(stableIds(document.body.innerHTML)).toMatchSnapshot();
     });
   }
+
+  it('states the charge for the selected plan directly above the button, in readable text', () => {
+    PaywallActions.open('export');
+    render(<PaywallDialog />);
+
+    const line = screen.getByTestId('charge-line');
+    expect(line.textContent).toBe('$29.97 today, then $29.97 a month until you cancel.');
+    // Not grey and not the smallest text in the dialog.
+    expect(line.className).toContain('text-foreground');
+    expect(line.className).toContain('text-sm');
+    expect(line.className).not.toMatch(/text-muted-foreground|text-xs/);
+    // Nothing sits between the charge line and the button.
+    const button = screen.getByRole('button', { name: 'Get Octree Pro' });
+    expect(line.nextElementSibling).toBe(button);
+    // And nothing but the charge line between the plans and the button.
+    const picker = screen.getByRole('radiogroup');
+    expect(picker.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('radio', { name: /annual/i }));
+    expect(screen.getByTestId('charge-line').textContent).toBe('$237 today, then $237 a year until you cancel.');
+    fireEvent.click(screen.getByRole('radio', { name: /semester/i }));
+    expect(screen.getByTestId('charge-line').textContent).toBe('$87 today, then $87 every 4 months until you cancel.');
+  });
+
+  it('never calls the renewing 4-month plan a pass', () => {
+    PaywallActions.open('export');
+    render(<PaywallDialog />);
+    expect(screen.getByRole('radio', { name: /semester plan/i })).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/semester pass/i);
+    expect(document.body.textContent).toMatch(/Renews every 4 months until you cancel/);
+  });
+
+  it('offers no trial and no countdown: the in-product paywall charges today', async () => {
+    PaywallActions.open('export');
+    render(<PaywallDialog />);
+    expect(document.body.textContent).not.toMatch(/free trial|days free|ends in|\d+h \d+m/i);
+    fireEvent.click(screen.getByRole('button', { name: 'Get Octree Pro' }));
+    await waitFor(() => expect(createCheckoutSession).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(createCheckoutSession).mock.calls[0][0]).toEqual({ plan: 'monthly', withTrial: false, source: 'paywall' });
+  });
+
+  it.each(VARIANTS)('links the terms, the privacy policy and the refund policy on %s', (_name, open) => {
+    open();
+    render(<PaywallDialog />);
+    expect(screen.getByRole('link', { name: 'Terms' })).toHaveAttribute('href', 'https://www.useoctree.com/terms');
+    expect(screen.getByRole('link', { name: 'Privacy' })).toHaveAttribute('href', 'https://www.useoctree.com/privacy');
+    expect(screen.getByRole('link', { name: 'Refund policy' })).toHaveAttribute('href', '/refund-policy');
+  });
+
+  it('the credit pack is priced above the Pro rate per edit, so it never undercuts the plan', () => {
+    PaywallActions.open('ai-edit', 'daily_limit');
+    render(<PaywallDialog />);
+    expect(screen.getByRole('button', { name: /^Buy 100 AI edits for \$15/ })).toBeInTheDocument();
+    expect(document.body.textContent).toContain('or buy 100 edits for $15 that never expire');
+    // $15 per 100 edits against $29.97 for PRO_MONTHLY_EDIT_LIMIT edits.
+    expect(CREDIT_PACKS.credits_100.amount / CREDIT_PACKS.credits_100.credits).toBeGreaterThan(
+      PRO_PLANS.monthly.amount / PRO_MONTHLY_EDIT_LIMIT
+    );
+  });
 });
 
 describe('PaywallDialog with the first-purchase offer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetStore();
-    PaywallActions.setFirstPurchaseOffer('welcome50');
+    PaywallActions.setFirstPurchaseOffer('welcome30');
   });
   afterEach(() => cleanup());
 
@@ -82,17 +144,25 @@ describe('PaywallDialog with the first-purchase offer', () => {
     render(<PaywallDialog />);
 
     // The crossed-out price and the button carry the offer; no separate note.
-    expect(screen.getByText('$14.98')).toBeInTheDocument();
+    expect(screen.getByText('$20.98')).toBeInTheDocument();
     expect(screen.queryByText(/applied at checkout/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Go Pro with 50% off' }));
+    // The charge line says what the first month costs and what follows it.
+    expect(screen.getByTestId('charge-line').textContent).toBe('$20.98 today, then $29.97 a month until you cancel.');
+    fireEvent.click(screen.getByRole('button', { name: 'Go Pro with 30% off' }));
 
     await waitFor(() => expect(createCheckoutSession).toHaveBeenCalledTimes(1));
     expect(vi.mocked(createCheckoutSession).mock.calls[0][0]).toEqual({
       plan: 'monthly',
       withTrial: false,
       source: 'paywall',
-      offer: 'welcome50',
+      offer: 'welcome30',
     });
+  });
+
+  it('prints no code to type and no deadline: the discount is applied by the server', () => {
+    PaywallActions.open('export');
+    render(<PaywallDialog />);
+    expect(document.body.textContent).not.toMatch(/WELCOME\d+|promo(tion)? code|use code|ends in|expires|\d+h \d+m|last chance/i);
   });
 
   it.each([
@@ -111,7 +181,10 @@ describe('PaywallDialog with the first-purchase offer', () => {
     render(<PaywallDialog />);
 
     fireEvent.click(screen.getByRole('radio', { name: /annual/i }));
-    expect(screen.queryByText('50% off your first month, applied at checkout')).not.toBeInTheDocument();
+    expect(screen.queryByText('30% off your first month, applied at checkout')).not.toBeInTheDocument();
+    // The year is charged in full: no discount on the charge line or the button.
+    expect(screen.getByTestId('charge-line').textContent).toBe('$237 today, then $237 a year until you cancel.');
+    expect(screen.queryByRole('button', { name: /% off/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Get Octree Pro' }));
 
     await waitFor(() => expect(createCheckoutSession).toHaveBeenCalledTimes(1));
@@ -126,18 +199,18 @@ describe('PaywallDialog with the first-purchase offer', () => {
     PaywallActions.open('generate', 'generate_quota', ['pro', 'single']);
     render(<PaywallDialog />);
 
-    expect(screen.getByText('$14.98 first month, then $29.97/mo')).toBeInTheDocument();
+    expect(screen.getByText('$20.98 first month, then $29.97/mo')).toBeInTheDocument();
     // The two-card layout keeps it short: the price line and the button carry the offer.
     expect(screen.queryByText(/applied at checkout/)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Generate this one — $2.99' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Generate this one — $8.99' })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Go Pro with 50% off' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Go Pro with 30% off' }));
     await waitFor(() => expect(createCheckoutSession).toHaveBeenCalledTimes(1));
     expect(vi.mocked(createCheckoutSession).mock.calls[0][0]).toEqual({
       plan: 'monthly',
       withTrial: false,
       source: 'paywall',
-      offer: 'welcome50',
+      offer: 'welcome30',
     });
   });
 
@@ -145,7 +218,7 @@ describe('PaywallDialog with the first-purchase offer', () => {
     PaywallActions.open('generate', 'generate_quota', ['pro', 'single']);
     render(<PaywallDialog />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Generate this one — $2.99' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Generate this one — $8.99' }));
     await waitFor(() => expect(createCheckoutSession).toHaveBeenCalledTimes(1));
     expect(vi.mocked(createCheckoutSession).mock.calls[0][0]).toEqual({ plan: 'generate_single', source: 'paywall' });
   });
@@ -163,11 +236,11 @@ describe('PaywallDialog with the first-purchase offer', () => {
       feature: 'export',
       reason: 'pro_feature',
       offers: ['pro'],
-      offer: 'welcome50',
+      offer: 'welcome30',
     });
 
     resetStore();
-    PaywallActions.setFirstPurchaseOffer('welcome50');
+    PaywallActions.setFirstPurchaseOffer('welcome30');
     PaywallActions.open('ai-edit', 'monthly_limit');
     expect(track).toHaveBeenLastCalledWith('paywall_shown', {
       feature: 'ai-edit',
@@ -195,12 +268,12 @@ describe('PaywallDialog export with the one-off "Export this document" offer', (
   });
   afterEach(() => cleanup());
 
-  it('renders the two-card layout: the $4.99 one-off first, then the Pro card', () => {
+  it('renders the two-card layout: the $14.99 one-off first, then the Pro card', () => {
     openExportSingle();
     render(<PaywallDialog />);
 
     expect(screen.getByText('Export this document', { selector: 'p' })).toBeInTheDocument();
-    expect(screen.getByText('$4.99 once')).toBeInTheDocument();
+    expect(screen.getByText('$14.99 once')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Unlock export' })).toBeInTheDocument();
     expect(screen.getByText('Octree Pro')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Go Pro for $29.97/mo' })).toBeInTheDocument();
@@ -209,7 +282,7 @@ describe('PaywallDialog export with the one-off "Export this document" offer', (
     expect(stableIds(document.body.innerHTML)).toMatchSnapshot();
   });
 
-  it('after the free export: says it was used, Pro first (primary), the $4.99 unlock second', () => {
+  it('after the free export: says it was used, Pro first (primary), the $14.99 unlock second', () => {
     PaywallActions.open('export', 'free_export_used', ['single', 'pro'], { projectId: PROJECT_ID });
     render(<PaywallDialog />);
 
@@ -253,11 +326,11 @@ describe('PaywallDialog export with the one-off "Export this document" offer', (
   });
 
   it('shows the first-purchase offer on the Pro card only; the one-off checkout carries no offer', async () => {
-    PaywallActions.setFirstPurchaseOffer('welcome50');
+    PaywallActions.setFirstPurchaseOffer('welcome30');
     openExportSingle();
     render(<PaywallDialog />);
 
-    expect(screen.getByText('$14.98 first month, then $29.97/mo')).toBeInTheDocument();
+    expect(screen.getByText('$20.98 first month, then $29.97/mo')).toBeInTheDocument();
     expect(screen.queryByText(/applied at checkout/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Unlock export' })).toBeInTheDocument();
 
@@ -271,17 +344,17 @@ describe('PaywallDialog export with the one-off "Export this document" offer', (
   });
 
   it('the Pro card still buys the monthly plan with the offer', async () => {
-    PaywallActions.setFirstPurchaseOffer('welcome50');
+    PaywallActions.setFirstPurchaseOffer('welcome30');
     openExportSingle();
     render(<PaywallDialog />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Go Pro with 50% off' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Go Pro with 30% off' }));
     await waitFor(() => expect(createCheckoutSession).toHaveBeenCalledTimes(1));
     expect(vi.mocked(createCheckoutSession).mock.calls[0][0]).toEqual({
       plan: 'monthly',
       withTrial: false,
       source: 'paywall',
-      offer: 'welcome50',
+      offer: 'welcome30',
     });
   });
 
@@ -338,12 +411,12 @@ describe('useSubscriptionUsage feeds the paywall store', () => {
       json: async () => ({
         hasSubscription: false,
         usage: { isPro: false, hasUnlimitedEdits: false, limitReached: true, monthlyLimitReached: false },
-        first_purchase_offer: 'welcome50',
+        first_purchase_offer: 'welcome30',
       }),
     }) as any;
 
     renderHook(() => useSubscriptionUsage());
-    await waitFor(() => expect(usePaywallStore.getState().firstPurchaseOffer).toBe('welcome50'));
+    await waitFor(() => expect(usePaywallStore.getState().firstPurchaseOffer).toBe('welcome30'));
     expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 });

@@ -239,10 +239,10 @@ describe('warm_lead_offer email', () => {
   });
 
   it.each([
-    ['daily_limit', 'ai-edit', "You hit the daily AI edit limit — here's 50% off your first month", 'the daily AI edit limit'],
-    ['pro_feature', 'export', 'Your PDF is one step away — 50% off your first month', 'the paywall when exporting your PDF'],
-    ['generate_quota', 'generate', 'Finish that document — 50% off your first month', 'the end of the free generation'],
-    ['pro_feature', 'ats', 'Get your resume past the ATS — 50% off your first month', 'the paywall on the ATS analysis of your resume'],
+    ['daily_limit', 'ai-edit', "You hit the daily AI edit limit — here's 30% off your first month", 'the daily AI edit limit'],
+    ['pro_feature', 'export', 'Your PDF is one step away — 30% off your first month', 'the paywall when exporting your PDF'],
+    ['generate_quota', 'generate', 'Finish that document — 30% off your first month', 'the end of the free generation'],
+    ['pro_feature', 'ats', 'Get your resume past the ATS — 30% off your first month', 'the paywall on the ATS analysis of your resume'],
   ])('renders the %s subject and line through the send path', async (reason, feature, subject, line) => {
     const { selectLifecycleCandidates } = await import('@/lib/lifecycle/select');
     const [candidate] = selectLifecycleCandidates({
@@ -272,11 +272,21 @@ describe('warm_lead_offer email', () => {
     expect(claims).toEqual([`lead-${reason}:warm_lead_offer`]);
     expect(sent[0].subject).toBe(subject);
     expect(text[0]).toContain(`I saw you ran into ${line} yesterday.`);
-    expect(text[0]).toContain('Use code WELCOME50 at checkout');
+    // No code to type: a printed code could be typed into the checkout of
+    // another plan. The button applies the discount, on the monthly plan.
+    expect(text[0]).not.toMatch(/WELCOME\d+|Use code|Code:/);
+    expect(text[0]).toContain('The button below applies it at checkout; there is no code to type.');
+    expect(text[0]).toContain("here's 30% off your first month of Pro on the monthly plan");
+    // What it costs after the discounted month.
     expect(text[0]).toContain(
-      'https://app.example.com/buy?offer=welcome50&utm_source=lifecycle&utm_campaign=warm_lead_offer&utm_medium=email'
+      'After the first month the plan renews at the regular monthly price, shown at checkout, until you cancel.'
     );
-    expect(html[0]).toContain('Claim 50% off');
+    // A standing offer: no deadline is claimed.
+    expect(text[0]).not.toMatch(/48 hours|expires|ends (today|tonight|soon)|last chance|only today/i);
+    expect(text[0]).toContain(
+      'https://app.example.com/buy?offer=welcome30&utm_source=lifecycle&utm_campaign=warm_lead_offer&utm_medium=email'
+    );
+    expect(html[0]).toContain('Claim 30% off');
     expect(html[0]).toContain(`token=lead-${reason}`);
     expect(sent[0].headers['List-Unsubscribe']).toBe(`<https://app.example.com/api/email/unsubscribe?token=lead-${reason}>`);
     expect(capture).toHaveBeenCalledWith(`lead-${reason}`, 'warm_lead_offer');
@@ -288,7 +298,102 @@ describe('warm_lead_offer email', () => {
       toolsUrl: 'https://tools.example.com',
       unsubscribeUrl: 'https://app.example.com/u',
     });
-    expect(content.subject).toBe('Your PDF is one step away — 50% off your first month');
+    expect(content.subject).toBe('Your PDF is one step away — 30% off your first month');
     expect(content.text).toContain('recently');
+  });
+});
+
+describe('plan_step_reminder email', () => {
+  const NOW = new Date('2026-12-28T14:30:00Z');
+  const signUp = {
+    userId: 'signup-1',
+    email: 'New@Example.com',
+    createdAt: '2026-12-20T00:00:00Z',
+    editCount: 0,
+    dailyResetDate: null,
+    isPro: false,
+    subscriptionStatus: 'inactive',
+    stripeCustomerId: null,
+    role: null,
+    firstProjectAt: null,
+    subscriptionEndedAt: null,
+    onboardingCompleted: false,
+    // 26.5 hours before the run.
+    lastPaywallHit: { feature: 'onboarding', reason: 'onboarding_required', createdAt: '2026-12-27T12:00:00Z' },
+  };
+
+  async function sendReminder(trialDays: number) {
+    const { selectLifecycleCandidates } = await import('@/lib/lifecycle/select');
+    const [candidate] = selectLifecycleCandidates({
+      users: [signUp],
+      suppressedEmails: [],
+      optedOutUserIds: [],
+      sent: [],
+      enabledTemplates: ['plan_step_reminder'],
+      now: NOW,
+      trialDays,
+    }).toSend;
+    expect(candidate.template).toBe('plan_step_reminder');
+
+    const html: string[] = [];
+    const text: string[] = [];
+    const fixture = deps({
+      mailer: {
+        async send(input) {
+          fixture.sent.push({ to: input.to, subject: input.subject, headers: input.headers });
+          html.push(input.html);
+          text.push(input.text);
+          return { id: 'msg_1', error: null };
+        },
+      },
+    });
+    const result = await sendLifecycleEmail(candidate, fixture.d);
+    return { result, ...fixture, html: html[0], text: text[0] };
+  }
+
+  it('says exactly what the trial is: a card today, nothing charged until it ends, cancel before then and pay nothing', async () => {
+    const { result, sent, claims, capture, html, text } = await sendReminder(7);
+
+    expect(result.sent).toBe(true);
+    expect(claims).toEqual(['signup-1:plan_step_reminder']);
+    expect(sent[0].to).toBe('new@example.com');
+    expect(sent[0].subject).toBe('Your 7-day free trial of Octree is waiting');
+    expect(text).toContain('You were setting up your account yesterday and left at the last step, choosing a plan');
+    expect(text).toContain('The Monthly and Annual plans start with 7 days free.');
+    expect(text).toContain('1. Today: You enter a card and get full Pro access. Nothing is charged.');
+    expect(text).toContain('2. During the 7 days: Cancel in Settings, under Billing, and you pay nothing.');
+    expect(text).toContain('3. After 7 days: The plan you picked starts and your card is charged its price.');
+    // The reader's price is regional and this email is rendered without it: none is quoted.
+    expect(text).not.toMatch(/\$\d/);
+    // No reminder before the charge is promised: the app sends none. (The
+    // campaign tag in the link is named plan_step_reminder; the copy is what counts.)
+    expect(text.replace(/https?:\/\/\S+/g, '')).not.toMatch(/remind|we('| wi)ll email you/i);
+    // No discount, no code, no deadline next to the trial.
+    expect(text).not.toMatch(/% off|promo|code|48 hours|last chance/i);
+    expect(html).toContain(
+      'href="https://app.example.com/onboarding?utm_source=lifecycle&amp;utm_medium=email&amp;utm_campaign=plan_step_reminder"'
+    );
+    expect(html).toContain('Start 7-day free trial');
+    expect(sent[0].headers['List-Unsubscribe']).toBe('<https://app.example.com/api/email/unsubscribe?token=signup-1>');
+    expect(capture).toHaveBeenCalledWith('signup-1', 'plan_step_reminder');
+  });
+
+  it('mentions no trial when the plan step offers none', async () => {
+    const { sent, html, text } = await sendReminder(0);
+    expect(sent[0].subject).toBe('Your Octree account is one step from ready');
+    expect(text).not.toMatch(/trial|free/i);
+    expect(text).toContain('Choose a plan and you are in. The plan page shows each price before you confirm, and you can cancel anytime in Settings.');
+    expect(html).toContain('Choose a plan');
+    expect(html).toContain('https://app.example.com/onboarding?');
+  });
+
+  it('renders without a visit or a trial too (the registry entry)', () => {
+    const content = renderLifecycleTemplate('plan_step_reminder', {
+      appUrl: 'https://app.example.com',
+      toolsUrl: 'https://tools.example.com',
+      unsubscribeUrl: 'https://app.example.com/u',
+    });
+    expect(content.subject).toBe('Your Octree account is one step from ready');
+    expect(content.text).toContain('You were setting up your account recently');
   });
 });

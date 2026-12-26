@@ -32,9 +32,9 @@ function freeRow(overrides: Partial<FirstPurchaseOfferRow> = {}): FirstPurchaseO
 }
 
 describe('firstPurchaseOfferFor: eligibility matrix', () => {
-  it('offers welcome50 to a free user who never paid', () => {
-    expect(firstPurchaseOfferFor(freeRow(), NOW)).toBe('welcome50');
-    expect(firstPurchaseOfferFor(freeRow({ subscription_status: null }), NOW)).toBe('welcome50');
+  it('offers welcome30 to a free user who never paid', () => {
+    expect(firstPurchaseOfferFor(freeRow(), NOW)).toBe('welcome30');
+    expect(firstPurchaseOfferFor(freeRow({ subscription_status: null }), NOW)).toBe('welcome30');
   });
 
   it.each<[string, Partial<FirstPurchaseOfferRow>]>([
@@ -92,12 +92,20 @@ describe('firstPurchaseOfferFor: eligibility matrix', () => {
         env: { LIFECYCLE_WARM_LEAD_OFFER_ENABLED: 'false', FIRST_PURCHASE_OFFER_ENABLED: 'false' },
       })
     ).toBeNull();
-    expect(firstPurchaseOfferFor(freeRow(), NOW, { env: {} })).toBe('welcome50');
+    expect(firstPurchaseOfferFor(freeRow(), NOW, { env: {} })).toBe('welcome30');
   });
 });
 
 describe('firstPurchaseOfferCopy', () => {
   it('derives the copy from PRO_PLANS.monthly and the offer', () => {
+    expect(firstPurchaseOfferCopy('welcome30')).toEqual({
+      priceLine: '$20.98 first month, then $29.97/mo',
+      note: '30% off your first month, applied at checkout',
+      button: 'Go Pro with 30% off',
+    });
+  });
+
+  it('still describes welcome50 for a link from an email already sent', () => {
     expect(firstPurchaseOfferCopy('welcome50')).toEqual({
       priceLine: '$14.98 first month, then $29.97/mo',
       note: '50% off your first month, applied at checkout',
@@ -123,7 +131,7 @@ function ledgerAdmin(rows: { credit?: unknown[]; generation?: unknown[]; error?:
 describe('resolveFirstPurchaseOffer (purchase ledgers)', () => {
   it('offers when both ledgers are empty', async () => {
     const admin = ledgerAdmin();
-    await expect(resolveFirstPurchaseOffer(admin, 'u1', freeRow(), { now: NOW })).resolves.toBe('welcome50');
+    await expect(resolveFirstPurchaseOffer(admin, 'u1', freeRow(), { now: NOW })).resolves.toBe('welcome30');
     expect(admin.from).toHaveBeenCalledWith('credit_purchases');
     expect(admin.from).toHaveBeenCalledWith('generation_purchases');
   });
@@ -159,7 +167,7 @@ describe('firstPurchaseOfferForUser (/buy)', () => {
   it('offers to a never-paid user: one user_usage read, two ledger reads, no Stripe', async () => {
     const session = sessionClient(freeRow());
     const admin = ledgerAdmin();
-    await expect(firstPurchaseOfferForUser(session, () => admin, user, NOW)).resolves.toBe('welcome50');
+    await expect(firstPurchaseOfferForUser(session, () => admin, user, NOW)).resolves.toBe('welcome30');
     expect(session.from).toHaveBeenCalledTimes(1);
     expect(admin.from).toHaveBeenCalledTimes(2);
     expect(mocks.resolveStripeCustomer).not.toHaveBeenCalled();

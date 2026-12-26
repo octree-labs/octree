@@ -105,8 +105,8 @@ export interface LifecycleRows {
   /**
    * Input-only tables that are not there yet (paywall_hits, migration
    * 20261021120000). Unlike `missingTables` they do not stop a live run:
-   * without them the templates that read them (warm_lead_offer) simply
-   * find nobody, and everything else sends as before.
+   * without them the templates that read them (warm_lead_offer,
+   * plan_step_reminder) simply find nobody, and everything else sends as before.
    */
   missingOptionalTables?: string[];
 }
@@ -121,7 +121,7 @@ export async function loadLifecycleRows(supabase: Db, now: Date = new Date()): P
       supabase
         .from('user_usage')
         .select(
-          'user_id, edit_count, daily_reset_date, is_pro, subscription_status, stripe_customer_id, stripe_subscription_id, current_period_start, current_period_end, pro_until, updated_at, role'
+          'user_id, edit_count, daily_reset_date, is_pro, subscription_status, stripe_customer_id, stripe_subscription_id, current_period_start, current_period_end, pro_until, updated_at, role, onboarding_completed'
         )
         .order('user_id')
         .range(from, to)
@@ -155,7 +155,7 @@ export async function loadLifecycleRows(supabase: Db, now: Date = new Date()): P
       // fails with undefined_column and is reported like a missing table.
       { onMissingTable: () => missingTables.push('lifecycle_emails') }
     ),
-    // The last week of paywall hits, for warm_lead_offer.
+    // The last week of paywall hits, for warm_lead_offer and plan_step_reminder.
     selectAll(
       (from, to) =>
         supabase
@@ -240,6 +240,7 @@ export async function loadLifecycleRows(supabase: Db, now: Date = new Date()): P
       lastActivityAt: lastActivity.get(user.id) ?? null,
       lastPaywallHit: lastHit.get(user.id) ?? null,
       hasOneOffPurchase: oneOffBuyers.has(user.id),
+      onboardingCompleted: row ? Boolean(row.onboarding_completed) : null,
     };
   });
 

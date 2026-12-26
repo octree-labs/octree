@@ -129,15 +129,15 @@ describe('pricingCatalog', () => {
     expect(c.proPlans.monthly).toMatchObject({ amount: 11.97, price: '$11.97' });
     expect(c.proPlans.annual).toMatchObject({ amount: 93, price: '$93' });
     expect(c.proPlans.annual.billingNote).toBe('Just $7.75 a month, billed yearly. Cancel anytime.');
-    expect(c.creditPack.label).toBe('100 AI edits for $2');
-    expect(c.exportSingle.price).toBe('$1.99');
-    expect(c.generateSingle.price).toBe('$0.99');
+    expect(c.creditPack.label).toBe('100 AI edits for $6');
+    expect(c.exportSingle.price).toBe('$5.99');
+    expect(c.generateSingle.price).toBe('$2.99');
   });
 
   it('feeds the first-purchase offer copy', () => {
-    const copy = firstPurchaseOfferCopy('welcome50', pricingCatalog('tier2').proPlans.monthly);
-    expect(copy.priceLine).toBe('$8.98 first month, then $17.97/mo');
-    expect(firstPurchaseOfferCopy('welcome50').priceLine).toBe('$14.98 first month, then $29.97/mo');
+    const copy = firstPurchaseOfferCopy('welcome30', pricingCatalog('tier2').proPlans.monthly);
+    expect(copy.priceLine).toBe('$12.58 first month, then $17.97/mo');
+    expect(firstPurchaseOfferCopy('welcome30').priceLine).toBe('$20.98 first month, then $29.97/mo');
   });
 });
 
@@ -177,7 +177,7 @@ describe('getOrCreatePrice with a regional tier', () => {
   });
 
   it('reuses an existing regional price at the right amount and caches per tier', async () => {
-    const { client, create, list } = makeClient([{ id: 'price_regional', unit_amount: 299 }]);
+    const { client, create, list } = makeClient([{ id: 'price_regional', unit_amount: 899 }]);
 
     await expect(getOrCreatePrice(PRICE_LOOKUP_KEYS.export_single, client, 'tier2')).resolves.toBe('price_regional');
     await getOrCreatePrice(PRICE_LOOKUP_KEYS.export_single, client, 'tier2');
@@ -187,14 +187,15 @@ describe('getOrCreatePrice with a regional tier', () => {
   });
 
   it('replaces a regional price whose amount no longer matches the table', async () => {
-    const { client, create } = makeClient([{ id: 'price_old', unit_amount: 249 }]);
+    // $2.99 was the tier2 export unlock until the 2026-12-26 increase of the one-offs.
+    const { client, create } = makeClient([{ id: 'price_old', unit_amount: 299 }]);
 
     const id = await getOrCreatePrice(PRICE_LOOKUP_KEYS.export_single, client, 'tier2');
 
     expect(id).toBe('price_octree_export_single__tier2');
     expect(create.mock.calls.at(-1)?.[0]).toMatchObject({
       lookup_key: 'octree_export_single__tier2',
-      unit_amount: 299,
+      unit_amount: 899,
       transfer_lookup_key: true,
     });
   });
@@ -204,7 +205,7 @@ describe('getOrCreatePrice with a regional tier', () => {
     await getOrCreatePrice(PRICE_LOOKUP_KEYS.export_single, client);
     expect(create.mock.calls[0][0]).toMatchObject({
       lookup_key: 'octree_export_single',
-      unit_amount: 499,
+      unit_amount: 1499,
       product_data: { name: 'Octree — Export this document' },
     });
   });

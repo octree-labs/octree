@@ -93,10 +93,12 @@ describe('DocumentPreview checkout plan', () => {
     expect(mockedCreateCheckoutSession.mock.calls[0][0]).toEqual({ plan: 'annual', withTrial: false, source: 'generate-preview' });
   });
 
-  it('sends plan: semester when the Semester pass is picked', async () => {
+  it('sends plan: semester when the Semester plan is picked', async () => {
     await openDocumentPreviewUpgradeDialog();
 
-    fireEvent.click(screen.getByRole('radio', { name: /semester pass/i }));
+    // A plan, not a pass: it renews, and the picker says so.
+    expect(screen.queryByRole('radio', { name: /semester pass/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: /semester plan/i }));
     fireEvent.click(screen.getByRole('button', { name: /subscribe now/i }));
 
     await waitFor(() => expect(mockedCreateCheckoutSession).toHaveBeenCalledTimes(1));
@@ -115,7 +117,8 @@ describe('DocumentPreview checkout plan', () => {
     expect(screen.getByText('$237')).toBeInTheDocument();
     expect(screen.getByText(/per year/)).toBeInTheDocument();
     expect(screen.getByText(/\$19\.75 a month, billed yearly/)).toBeInTheDocument();
-    expect(screen.queryByText(/4\.99/)).not.toBeInTheDocument();
+    // The retired weekly plan was $4.99 a week.
+    expect(screen.queryByText(/\$4\.99/)).not.toBeInTheDocument();
     expect(screen.queryByText(/per week/)).not.toBeInTheDocument();
   });
 
@@ -123,21 +126,21 @@ describe('DocumentPreview checkout plan', () => {
     PaywallActions.open('ai-edit');
     render(<PaywallDialog />);
 
-    expect(screen.getByText(/buy 100 edits for \$5/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /buy 100 ai edits for \$5/i }));
+    expect(screen.getByText(/buy 100 edits for \$15/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /buy 100 ai edits for \$15/i }));
 
     await waitFor(() => expect(mockedCreateCheckoutSession).toHaveBeenCalledTimes(1));
     expect(mockedCreateCheckoutSession.mock.calls[0][0]).toEqual({ plan: 'credits_100', source: 'paywall' });
   });
 
-  it('leads the generate-quota paywall with the $2.99 one-off, Pro second, and sends the right plan for each', async () => {
+  it('leads the generate-quota paywall with the $8.99 one-off, Pro second, and sends the right plan for each', async () => {
     PaywallActions.open('generate', 'generate_quota', ['pro', 'single']);
     render(<PaywallDialog />);
 
     expect(screen.getByText(/used your free generation/i)).toBeInTheDocument();
 
     const buttons = screen.getAllByRole('button').map((b) => b.textContent ?? '');
-    const single = buttons.findIndex((t) => /generate this one — \$2\.99/i.test(t));
+    const single = buttons.findIndex((t) => /generate this one — \$8\.99/i.test(t));
     const pro = buttons.findIndex((t) => /go pro for \$29\.97\/mo/i.test(t));
     const notNow = buttons.findIndex((t) => /not now/i.test(t));
     expect(single).toBeGreaterThanOrEqual(0);
@@ -173,6 +176,6 @@ describe('DocumentPreview checkout plan', () => {
 
     expect(screen.getByText(/used this month's AI edits/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /get octree pro/i })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /buy 100 ai edits for \$5/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /buy 100 ai edits for \$15/i })).toBeInTheDocument();
   });
 });

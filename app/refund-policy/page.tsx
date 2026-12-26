@@ -46,9 +46,26 @@ export default function RefundPolicyPage() {
                             <p className="text-neutral-600">
                                 Please ensure that you review all product details, pricing, and
                                 plan features carefully before completing your purchase. If you
-                                have questions about functionality or suitability, we encourage
-                                you to try the free version or contact us prior to subscribing.
+                                have questions about functionality or suitability, contact us
+                                before subscribing, or start with the free trial where the plan
+                                page offers one.
                             </p>
+
+                            <div className="pt-4">
+                                <h2 className="mb-3 text-xl font-semibold text-neutral-900">
+                                    Free trials
+                                </h2>
+                                <p className="text-neutral-600">
+                                    When a plan starts with a free trial, nothing is charged until
+                                    the trial ends. Cancel before then in Settings, under Billing,
+                                    and you are not charged at all. If you do not cancel, your plan
+                                    starts when the trial ends and the price shown at checkout is
+                                    charged; that payment is a purchase under this policy. Plans
+                                    that start with a free trial are not sold with the money-back
+                                    guarantee below: the trial is the time to find out, before
+                                    anything is charged, whether Octree works for your document.
+                                </p>
+                            </div>
 
                             <div className="pt-4">
                                 <h2 className="mb-3 text-xl font-semibold text-neutral-900">
@@ -63,7 +80,8 @@ export default function RefundPolicyPage() {
                                         {SUPPORT_EMAIL}
                                     </a>{' '}
                                     within those {MONEY_BACK_GUARANTEE_DAYS} days for a full refund
-                                    of that payment, no questions asked.
+                                    of that payment. We take your word that it did not compile: no
+                                    proof is needed.
                                 </p>
                             </div>
                             <div className="pt-4">

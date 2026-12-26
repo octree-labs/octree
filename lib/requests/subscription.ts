@@ -14,6 +14,12 @@ interface CreateCheckoutSessionOptions {
    * weekly plan, which the API now refuses; new callers pass `plan`.
    */
   annual?: boolean;
+  /**
+   * Ask for the free trial (lib/trial.ts). Send it only when the page
+   * showed trial wording, i.e. GET /api/offer said this user gets one: the
+   * route grants it to an eligible account and refuses the checkout
+   * otherwise (`CheckoutError` with code `trial_unavailable`).
+   */
   withTrial?: boolean;
   /**
    * Where the checkout was started from. Captured on `checkout_started` by
@@ -24,8 +30,9 @@ interface CreateCheckoutSessionOptions {
   /** For a checkout from /generate: how the visitor reached /generate. */
   entry?: GenerateEntry;
   /**
-   * A discount from lib/checkout-offers.ts (`/buy?offer=welcome50`). The
-   * route applies it when it covers the plan and drops it otherwise.
+   * A discount from lib/checkout-offers.ts (`/buy?offer=welcome30`). The
+   * route applies it for a first-time buyer when it covers the plan and
+   * drops it otherwise.
    */
   offer?: CheckoutOfferId;
   /** Required for `export_single`: the project whose export is unlocked. Ignored otherwise. */
@@ -40,6 +47,28 @@ interface CreateCheckoutSessionOptions {
    * draft became); /success links there instead of the dashboard.
    */
   successPath?: string;
+}
+
+/**
+ * A checkout the route refused. `code` is the route's machine-readable
+ * reason when it gives one (`trial_unavailable`); `message` is its text for
+ * the user.
+ */
+export class CheckoutError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'CheckoutError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** The route's answer to a trial request from an account that does not get one. */
+export function isTrialUnavailable(error: unknown): error is CheckoutError {
+  return error instanceof CheckoutError && error.code === 'trial_unavailable';
 }
 
 /**
@@ -89,7 +118,11 @@ export const createCheckoutSession = async ({
 
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}));
-    throw new Error(errorData.error || 'Failed to create checkout session');
+    throw new CheckoutError(
+      errorData.error || 'Failed to create checkout session',
+      response.status,
+      typeof errorData.code === 'string' ? errorData.code : undefined
+    );
   }
 
   return response.text();

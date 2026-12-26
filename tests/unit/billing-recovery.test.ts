@@ -4,8 +4,10 @@ import { enteredDelinquency } from '@/lib/stripe-webhook';
 import {
   CHECKOUT_OFFER_DELAY_MS,
   PAYMENT_FAILED_REMINDER_DELAY_MS,
+  checkoutTrialDays,
   describeAbandonedCheckout,
   describeFailedInvoice,
+  introOfferReturnPath,
   latestInvoiceId,
   selectBillingFollowUps,
   usageRowHasSubscription,
@@ -112,12 +114,65 @@ describe('invoice and session helpers', () => {
       customerId: 'cus_1',
       recoveryUrl: 'https://r/1',
       recoveryExpiresAt: 99,
+      trialDays: 0,
+      offer: null,
     });
     expect(describeAbandonedCheckout({ id: 'cs_2', mode: 'payment', metadata: {} })).toBeNull();
     expect(describeAbandonedCheckout({ id: 'cs_3', mode: 'payment', metadata: { user_id: 'u1' } })).toMatchObject({
       recoveryUrl: null,
       customerId: null,
     });
+  });
+
+  it('reads the introductory offer an expired session carried off its metadata', () => {
+    // A trial session: no Stripe recovery link (lib/checkout-plans.ts) and a zero total.
+    expect(
+      describeAbandonedCheckout({
+        id: 'cs_trial',
+        mode: 'subscription',
+        metadata: { user_id: 'u1', plan: 'annual', trial_days: '7' },
+        amount_total: 0,
+        currency: 'usd',
+      })
+    ).toMatchObject({ plan: 'annual', trialDays: 7, offer: null, recoveryUrl: null, recoveryExpiresAt: null });
+    expect(
+      describeAbandonedCheckout({
+        id: 'cs_offer',
+        mode: 'subscription',
+        metadata: { user_id: 'u1', plan: 'monthly', offer: 'welcome30' },
+      })
+    ).toMatchObject({ trialDays: 0, offer: 'welcome30' });
+    expect(describeAbandonedCheckout({ id: 'cs_x', mode: 'subscription', metadata: { user_id: 'u1', offer: '' } })).toMatchObject({
+      offer: null,
+    });
+  });
+
+  it.each([
+    ['7', 7],
+    [7, 7],
+    ['3', 3],
+    ['0', 0],
+    ['-2', 0],
+    ['abc', 0],
+    ['', 0],
+    [undefined, 0],
+    [null, 0],
+    [2.5, 0],
+  ])('reads %s trial days as %i', (value, days) => {
+    expect(checkoutTrialDays(value)).toBe(days);
+  });
+
+  it('sends a cart with an introductory offer back into the app, and no other cart', () => {
+    // The free trial is the onboarding plan step's: the only page that starts one.
+    expect(introOfferReturnPath({ trialDays: 7, offer: null })).toBe('/onboarding');
+    expect(introOfferReturnPath({ trialDays: 0, offer: 'welcome30' })).toBe('/buy?offer=welcome30');
+    // The link in an email from before the offer changed still names its own offer.
+    expect(introOfferReturnPath({ trialDays: 0, offer: 'welcome50' })).toBe('/buy?offer=welcome50');
+    // A trial session never also carries a discount; if one somehow did, the plan step wins.
+    expect(introOfferReturnPath({ trialDays: 7, offer: 'welcome30' })).toBe('/onboarding');
+    expect(introOfferReturnPath({ trialDays: 0, offer: null })).toBeNull();
+    // An id this version does not know is not an offer it can hand out again.
+    expect(introOfferReturnPath({ trialDays: 0, offer: 'free100' })).toBeNull();
   });
 
   it('appends the promotion code to the recovery URL', () => {
@@ -254,6 +309,99 @@ describe('billing recovery templates', () => {
     expect(noOffer.text).not.toContain('COMEBACK');
   });
 
+  describe('a cart with an introductory offer', () => {
+    const unsubscribeUrl = 'https://app.example.com/api/email/unsubscribe?token=t';
+    const trialCart = {
+      recoveryUrl: 'https://app.example.com/onboarding',
+      plan: 'annual',
+      // What Stripe reports for a trial session: nothing due today.
+      amountCents: 0,
+      currency: 'usd',
+      promoCode: null,
+      trialDays: 7,
+      hasFreePlan: false,
+      unsubscribeUrl,
+    };
+    const discountedCart = {
+      recoveryUrl: 'https://app.example.com/buy?offer=welcome30',
+      plan: 'monthly',
+      // The discounted first payment, not the plan's price.
+      amountCents: 2098,
+      currency: 'usd',
+      promoCode: null,
+      offerLabel: '30% off your first month',
+      hasFreePlan: true,
+      unsubscribeUrl,
+    };
+
+    it('a trial cart: names the plan and the trial, never a $0 price, and links back to the plan step', () => {
+      const { html, text } = checkoutRecoveryEmail(trialCart);
+      expect(text).toContain('You started checking out for Octree Pro annual with a 7-day free trial and did not finish.');
+      expect(text).toContain('In your cart: Octree Pro annual with a 7-day free trial');
+      expect(text).not.toContain('$0');
+      expect(text).not.toContain('/year');
+      // What the trial is, once more: no charge until it ends, and how to cancel.
+      expect(text).toContain(
+        'The 7-day free trial is still yours: nothing is charged until it ends, and cancelling before then (Settings, then Billing) costs nothing.'
+      );
+      // The button goes into the app, so the copy does not claim to reopen a Stripe session.
+      expect(text).toContain('nothing was charged, and the link below takes you back to it.');
+      expect(text).not.toContain('reopens the same checkout');
+      expect(html).toContain(
+        'href="https://app.example.com/onboarding?utm_source=lifecycle&amp;utm_medium=email&amp;utm_campaign=checkout_recovery"'
+      );
+      // No reminder before the trial ends is promised: the app sends none.
+      expect(text).not.toMatch(/remind/i);
+    });
+
+    it('a monthly trial cart is named as monthly', () => {
+      expect(checkoutRecoveryEmail({ ...trialCart, plan: 'monthly' }).text).toContain('Octree Pro monthly with a 7-day free trial');
+    });
+
+    it('a discounted cart: names the discount and what follows it, never the discounted total as the plan price', () => {
+      const { html, text } = checkoutRecoveryEmail(discountedCart);
+      expect(text).toContain('In your cart: Octree Pro monthly with 30% off your first month');
+      expect(text).not.toContain('$20.98');
+      expect(text).not.toContain('/month)');
+      expect(text).toContain(
+        'Your discount (30% off your first month) is applied again at checkout. After that the plan renews at the regular monthly price, shown at checkout, until you cancel.'
+      );
+      expect(text).not.toContain('reopens the same checkout');
+      expect(html).toContain('href="https://app.example.com/buy?offer=welcome30&amp;utm_source=lifecycle&amp;utm_medium=email&amp;utm_campaign=checkout_recovery"');
+    });
+
+    it('the last note for either carries no promotion code and restates the offer', () => {
+      const trial = checkoutRecoveryOfferEmail(trialCart);
+      expect(trial.subject).toBe('Still thinking about Octree Pro?');
+      expect(trial.text).toContain('One last note about the checkout you left open for Octree Pro annual with a 7-day free trial.');
+      expect(trial.text).toContain('The 7-day free trial is still yours: nothing is charged until it ends, and cancelling before then costs nothing.');
+      expect(trial.text).not.toMatch(/COMEBACK|promotion code|half price/i);
+      // A sign-up behind the onboarding paywall has no free plan to be told about.
+      expect(trial.text).not.toContain('Free stays free');
+
+      const discounted = checkoutRecoveryOfferEmail(discountedCart);
+      expect(discounted.text).toContain('Your discount (30% off your first month) is applied again at checkout');
+      expect(discounted.text).toContain('Free stays free');
+      expect(discounted.text).not.toMatch(/COMEBACK|promotion code|half price/i);
+    });
+
+    it('an ordinary cart keeps its wording: the Stripe link reopens the same checkout, at the plan price', () => {
+      const plain = { recoveryUrl: 'https://checkout.stripe.com/c/pay/x', plan: 'annual', amountCents: 23700, currency: 'usd', promoCode: null, unsubscribeUrl };
+      const { text } = checkoutRecoveryEmail(plain);
+      expect(text).toContain('You started checking out for Octree Pro annual ($237.00/year) and did not finish. No problem; the link below reopens the same checkout, nothing was charged.');
+      expect(checkoutRecoveryOfferEmail(plain).text).toContain('One last note about the Octree Pro annual ($237.00/year) checkout you left open. The link below reopens it; nothing was charged.');
+    });
+
+    it('says "free stays free" only to a reader who has a free plan', () => {
+      const plain = { recoveryUrl: 'https://checkout.stripe.com/c/pay/x', plan: 'semester', amountCents: 8700, currency: 'usd', promoCode: null, unsubscribeUrl };
+      expect(checkoutRecoveryOfferEmail(plain).text).toContain('Free stays free');
+      expect(checkoutRecoveryOfferEmail({ ...plain, hasFreePlan: true }).text).toContain('Free stays free');
+      const paywalled = checkoutRecoveryOfferEmail({ ...plain, hasFreePlan: false }).text;
+      expect(paywalled).not.toContain('Free stays free');
+      expect(paywalled).toContain('Pro is 500 AI edits a month');
+    });
+  });
+
   it('formats money', () => {
     expect(formatMoney(999, 'usd')).toBe('$9.99');
     expect(formatMoney(7900, 'USD')).toBe('$79.00');
@@ -266,7 +414,9 @@ describe('billing recovery templates', () => {
 
 function fakeDeps(options: { ledgerUnavailable?: boolean; mayEmail?: boolean } = {}) {
   const claimed = new Set<string>();
-  const sent: Array<{ to: string; subject: string; html: string }> = [];
+  /** The payload each claimed row stored, by `${userId}:${template}:${ref}`. */
+  const payloads = new Map<string, Record<string, unknown> | undefined>();
+  const sent: Array<{ to: string; subject: string; html: string; text: string }> = [];
   /** Keys closed by markSkipped: `${userId}:${template}:${ref}` with the reason. */
   const skipped: Array<{ key: string; reason: string }> = [];
   const capture = vi.fn();
@@ -275,16 +425,17 @@ function fakeDeps(options: { ledgerUnavailable?: boolean; mayEmail?: boolean } =
     throttleMs: 0,
     mailer: {
       async send(input) {
-        sent.push({ to: input.to, subject: input.subject, html: input.html });
+        sent.push({ to: input.to, subject: input.subject, html: input.html, text: input.text });
         return { id: `msg_${sent.length}`, error: null };
       },
     },
     ledger: {
-      async claim({ userId, template, ref }) {
+      async claim({ userId, template, ref, payload }) {
         if (options.ledgerUnavailable) throw new LifecycleLedgerUnavailableError("column 'ref' missing");
         const key = `${userId}:${template}:${ref}`;
         if (claimed.has(key)) return false;
         claimed.add(key);
+        payloads.set(key, payload);
         return true;
       },
       async markSent() {},
@@ -301,12 +452,19 @@ function fakeDeps(options: { ledgerUnavailable?: boolean; mayEmail?: boolean } =
     toolsUrl: 'https://tools.example.com',
     unsubscribeUrl: (userId) => `https://app.example.com/api/email/unsubscribe?token=${userId}`,
   };
-  return { deps, claimed, sent, skipped, capture };
+  return { deps, claimed, payloads, sent, skipped, capture };
 }
 
 function fakeSupabase(options: {
   email?: string | null;
-  usage?: { is_pro: boolean; subscription_status: string | null; stripe_customer_id?: string | null } | null;
+  /** auth.users.created_at; absent means unknown, which the onboarding paywall counts as a new account. */
+  createdAt?: string;
+  /** The user_usage row; the introductory-offer rules read more of it than the subscription check. */
+  usage?: Record<string, unknown> | null;
+  /** A row in credit_purchases: the user has made a one-off purchase. */
+  oneOffPurchase?: boolean;
+  /** The purchase ledgers cannot be read. */
+  purchaseLedgerError?: boolean;
   ledgerRows?: Array<Record<string, unknown>>;
   ledgerError?: { code: string; message: string } | null;
   /** Rows the checkout-recovery cooldown query finds (delivered recovery emails in the window). */
@@ -340,8 +498,27 @@ function fakeSupabase(options: {
     return chain;
   }
   return {
-    auth: { admin: { getUserById: async () => ({ data: { user: options.email === null ? null : { email: options.email ?? 'A@Example.com' } }, error: null }) } },
+    auth: {
+      admin: {
+        getUserById: async () => ({
+          data: { user: options.email === null ? null : { email: options.email ?? 'A@Example.com', created_at: options.createdAt } },
+          error: null,
+        }),
+      },
+    },
     from: (table: string) => {
+      // The purchase ledgers behind the first-time-buyer rule (lib/first-purchase-offer-server.ts).
+      if (table === 'credit_purchases' || table === 'generation_purchases') {
+        const rows = table === 'credit_purchases' && options.oneOffPurchase ? [{ id: 'purchase_1' }] : [];
+        return {
+          select: () => ({
+            eq: () => ({
+              limit: async () =>
+                options.purchaseLedgerError ? { data: null, error: { message: 'db down' } } : { data: rows, error: null },
+            }),
+          }),
+        };
+      }
       if (table === 'user_usage') {
         return { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: options.usage ?? null, error: null }) }) }) };
       }
@@ -514,6 +691,203 @@ describe('sendCheckoutRecoveryEmail', () => {
     const supabase = fakeSupabase({ usage: { is_pro: false, subscription_status: 'inactive' }, recentRecoveryRows: [] });
     expect(await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session })).toMatchObject({ sent: true });
     expect(sent).toHaveLength(1);
+  });
+
+  it('stores Stripe\'s recovery URL and its expiry for an ordinary cart', async () => {
+    const { deps, payloads } = fakeDeps();
+    const supabase = fakeSupabase({ usage: { is_pro: false, subscription_status: 'inactive' } });
+    await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session });
+    expect(payloads.get('u1:checkout_recovery:cs_1')).toMatchObject({
+      recovery_url: 'https://r/1',
+      recovery_expires_at: 1,
+      trial_days: 0,
+      offer: null,
+    });
+  });
+
+  // A new sign-up on the onboarding plan step who has never bought anything.
+  const signUp = {
+    is_pro: false,
+    subscription_status: 'inactive',
+    stripe_customer_id: null,
+    stripe_subscription_id: null,
+    pro_until: null,
+    edit_credits: 0,
+    generation_credits: 0,
+    onboarding_completed: false,
+  };
+
+  describe('a cart with the free trial', () => {
+    // As the checkout route opens it: no Stripe recovery link, nothing due today.
+    const trialSession = {
+      id: 'cs_trial',
+      mode: 'subscription',
+      metadata: { user_id: 'u1', plan: 'annual', trial_days: '7' },
+      amount_total: 0,
+      currency: 'usd',
+      customer: null,
+    } as any;
+
+    it('is chased with a link to the plan step, where the trial is decided again', async () => {
+      const { deps, sent, payloads } = fakeDeps();
+      const supabase = fakeSupabase({ usage: signUp, createdAt: '2026-12-20T00:00:00Z' });
+
+      const result = await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session: trialSession });
+
+      expect(result).toMatchObject({ sent: true, template: 'checkout_recovery', ref: 'cs_trial', checkout: { trialDays: 7 } });
+      expect(sent[0].html).toContain('href="https://app.example.com/onboarding?utm_source=lifecycle&amp;utm_medium=email&amp;utm_campaign=checkout_recovery"');
+      expect(sent[0].text).toContain('Octree Pro annual with a 7-day free trial');
+      expect(sent[0].text).toContain('The 7-day free trial is still yours');
+      expect(sent[0].text).not.toContain('$0');
+      // The follow-up reads the link, the trial and "never expires" off the ledger row.
+      expect(payloads.get('u1:checkout_recovery:cs_trial')).toMatchObject({
+        recovery_url: 'https://app.example.com/onboarding',
+        recovery_expires_at: null,
+        trial_days: 7,
+        offer: null,
+        plan: 'annual',
+        mode: 'subscription',
+      });
+    });
+
+    it('never uses a Stripe recovery link, even when the session has one: it would reopen the trial unchecked', async () => {
+      const { deps, sent, payloads } = fakeDeps();
+      const supabase = fakeSupabase({ usage: signUp });
+      const withStripeLink = {
+        ...trialSession,
+        after_expiration: { recovery: { enabled: true, allow_promotion_codes: false, url: 'https://checkout.stripe.com/c/recover', expires_at: 99 } },
+      };
+
+      expect(await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session: withStripeLink })).toMatchObject({ sent: true });
+
+      expect(sent[0].html).not.toContain('checkout.stripe.com');
+      expect(sent[0].html).toContain('https://app.example.com/onboarding');
+      expect(payloads.get('u1:checkout_recovery:cs_trial')).toMatchObject({
+        recovery_url: 'https://app.example.com/onboarding',
+        recovery_expires_at: null,
+      });
+    });
+
+    it.each([
+      ['finished onboarding since', { onboarding_completed: true }],
+      ['started (and cancelled) a trial since', { stripe_customer_id: 'cus_1', stripe_subscription_id: 'sub_1', subscription_status: 'canceled' }],
+      ['bought edit credits since', { edit_credits: 100 }],
+    ])('is not chased once the trial is no longer theirs (%s)', async (_label, fields) => {
+      const { deps, sent, claimed } = fakeDeps();
+      const supabase = fakeSupabase({ usage: { ...signUp, ...fields } });
+
+      const result = await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session: trialSession });
+
+      expect(result).toMatchObject({ sent: false, ref: 'cs_trial', reason: 'trial no longer available' });
+      expect(sent).toHaveLength(0);
+      // No ledger row, so no last note follows either.
+      expect(claimed.size).toBe(0);
+    });
+
+    it('is not chased when a one-off purchase is on record in the ledgers', async () => {
+      const { deps, sent } = fakeDeps();
+      const supabase = fakeSupabase({ usage: signUp, oneOffPurchase: true });
+      expect(await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session: trialSession })).toMatchObject({
+        sent: false,
+        reason: 'trial no longer available',
+      });
+      expect(sent).toHaveLength(0);
+    });
+
+    it('is not chased with the trial switched off', async () => {
+      vi.stubEnv('ONBOARDING_TRIAL_ENABLED', 'false');
+      try {
+        const { deps, sent } = fakeDeps();
+        const supabase = fakeSupabase({ usage: signUp });
+        expect(await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session: trialSession })).toMatchObject({
+          sent: false,
+          reason: 'trial no longer available',
+        });
+        expect(sent).toHaveLength(0);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('goes by the row alone when the purchase ledgers cannot be read', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { deps, sent } = fakeDeps();
+      const supabase = fakeSupabase({ usage: signUp, purchaseLedgerError: true });
+      expect(await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session: trialSession })).toMatchObject({ sent: true });
+      expect(sent).toHaveLength(1);
+      error.mockRestore();
+    });
+  });
+
+  describe('a cart with the first-purchase discount', () => {
+    const discountedSession = {
+      id: 'cs_offer',
+      mode: 'subscription',
+      metadata: { user_id: 'u1', plan: 'monthly', offer: 'welcome30' },
+      // The discounted first payment.
+      amount_total: 2098,
+      currency: 'usd',
+      customer: null,
+    } as any;
+    // A free user from before the onboarding paywall.
+    const freeUser = { ...signUp, onboarding_completed: true };
+
+    it('is chased with a link to /buy with the offer, where the checkout applies it again', async () => {
+      const { deps, sent, payloads } = fakeDeps();
+      const supabase = fakeSupabase({ usage: freeUser, createdAt: '2026-06-01T00:00:00Z' });
+
+      const result = await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session: discountedSession });
+
+      expect(result).toMatchObject({ sent: true, ref: 'cs_offer', checkout: { offer: 'welcome30', trialDays: 0 } });
+      expect(sent[0].html).toContain('href="https://app.example.com/buy?offer=welcome30&amp;utm_source=lifecycle&amp;utm_medium=email&amp;utm_campaign=checkout_recovery"');
+      expect(sent[0].text).toContain('Octree Pro monthly with 30% off your first month');
+      expect(sent[0].text).toContain('Your discount (30% off your first month) is applied again at checkout.');
+      // The session total is the discounted first payment: never quoted as the monthly price.
+      expect(sent[0].text).not.toContain('$20.98');
+      expect(payloads.get('u1:checkout_recovery:cs_offer')).toMatchObject({
+        recovery_url: 'https://app.example.com/buy?offer=welcome30',
+        recovery_expires_at: null,
+        offer: 'welcome30',
+        trial_days: 0,
+      });
+    });
+
+    it('a cart from a link in an email sent before the offer changed goes back with its own offer', async () => {
+      const { deps, sent } = fakeDeps();
+      const supabase = fakeSupabase({ usage: freeUser });
+      const legacy = {
+        ...discountedSession,
+        metadata: { user_id: 'u1', plan: 'monthly', offer: 'welcome50' },
+        // Opened before 2026-12-26, when a discounted session still got a Stripe recovery link.
+        after_expiration: { recovery: { enabled: true, url: 'https://checkout.stripe.com/c/recover', expires_at: 99 } },
+      };
+      expect(await sendCheckoutRecoveryEmail({ stripe, supabase, deps, session: legacy })).toMatchObject({ sent: true });
+      expect(sent[0].html).toContain('https://app.example.com/buy?offer=welcome50');
+      expect(sent[0].html).not.toContain('checkout.stripe.com');
+      expect(sent[0].text).toContain('50% off your first month');
+    });
+
+    it.each([
+      ['bought edit credits since', { usage: { ...freeUser, edit_credits: 100 } }],
+      ['bought a Deadline Pass that has ended', { usage: { ...freeUser, pro_until: '2026-01-01T00:00:00Z' } }],
+      ['a one-off purchase on record in the ledgers', { usage: freeUser, oneOffPurchase: true }],
+    ])('is not chased once they are no longer a first-time buyer (%s)', async (_label, options) => {
+      const { deps, sent, claimed } = fakeDeps();
+      const result = await sendCheckoutRecoveryEmail({ stripe, supabase: fakeSupabase(options), deps, session: discountedSession });
+      expect(result).toMatchObject({ sent: false, ref: 'cs_offer', reason: 'offer no longer available' });
+      expect(sent).toHaveLength(0);
+      expect(claimed.size).toBe(0);
+    });
+
+    it('an unknown offer id is not an offer: without a Stripe link there is no way back to send', async () => {
+      const { deps, sent } = fakeDeps();
+      const unknown = { ...discountedSession, metadata: { user_id: 'u1', plan: 'monthly', offer: 'free100' } };
+      expect(await sendCheckoutRecoveryEmail({ stripe, supabase: fakeSupabase({ usage: freeUser }), deps, session: unknown })).toMatchObject({
+        sent: false,
+        reason: 'no recovery url',
+      });
+      expect(sent).toHaveLength(0);
+    });
   });
 });
 
@@ -699,5 +1073,122 @@ describe('runBillingFollowUps', () => {
       now,
     });
     expect(summary.available).toBe(false);
+  });
+
+  describe('the last note for a cart with an introductory offer', () => {
+    const recoveryRow = (payload: Record<string, unknown>) => ({
+      user_id: 'u3',
+      email: 'c@example.com',
+      template: 'checkout_recovery',
+      ref: 'cs_intro',
+      payload: { mode: 'subscription', currency: 'usd', recovery_expires_at: null, ...payload },
+      sent_at: new Date(t0).toISOString(),
+      resend_id: 'msg_3',
+      error: null,
+    });
+    const trialRow = recoveryRow({ recovery_url: 'https://app.example.com/onboarding', plan: 'annual', amount_cents: 0, trial_days: 7, offer: null });
+    const discountRow = recoveryRow({
+      recovery_url: 'https://app.example.com/buy?offer=welcome30',
+      plan: 'monthly',
+      amount_cents: 2098,
+      trial_days: 0,
+      offer: 'welcome30',
+    });
+    const signUp = {
+      is_pro: false,
+      subscription_status: 'inactive',
+      stripe_customer_id: null,
+      stripe_subscription_id: null,
+      pro_until: null,
+      edit_credits: 0,
+      generation_credits: 0,
+      onboarding_completed: false,
+    };
+
+    it('a trial cart gets the plain last note: no comeback code, the plan-step link, no "free stays free" behind the paywall', async () => {
+      const { deps, sent } = fakeDeps();
+      const stripe = stripeWith('past_due');
+      const summary = await runBillingFollowUps({
+        stripe,
+        supabase: fakeSupabase({ ledgerRows: [trialRow], usage: signUp, createdAt: '2026-12-20T00:00:00Z' }),
+        deps,
+        now,
+      });
+
+      expect(summary.checkout_recovery_offer).toEqual({ due: 1, sent: 1, skipped: 0, promo_code: null });
+      // The comeback code is not even looked up: one introductory offer is all a checkout gets.
+      expect(stripe.promotionCodes.list).not.toHaveBeenCalled();
+      expect(sent[0].subject).toBe('Still thinking about Octree Pro?');
+      expect(sent[0].html).toContain('href="https://app.example.com/onboarding?utm_source=lifecycle&amp;utm_medium=email&amp;utm_campaign=checkout_recovery_offer"');
+      expect(sent[0].html).not.toContain('prefilled_promo_code');
+      expect(sent[0].text).toContain('The 7-day free trial is still yours');
+      expect(sent[0].text).not.toMatch(/COMEBACK|half price/i);
+      expect(sent[0].text).not.toContain('Free stays free');
+    });
+
+    it('a trial cart is closed, not chased, once the trial is no longer theirs', async () => {
+      const { deps, sent, skipped } = fakeDeps();
+      const summary = await runBillingFollowUps({
+        stripe: stripeWith('past_due'),
+        // Finished onboarding on the free path since the first email.
+        supabase: fakeSupabase({ ledgerRows: [trialRow], usage: { ...signUp, onboarding_completed: true } }),
+        deps,
+        now,
+      });
+      expect(summary.checkout_recovery_offer).toMatchObject({ due: 1, sent: 0, skipped: 1 });
+      expect(sent).toHaveLength(0);
+      expect(skipped).toEqual([{ key: 'u3:checkout_recovery_offer:cs_intro', reason: 'trial no longer available' }]);
+    });
+
+    it('a discounted cart gets the plain last note with its own link, and "free stays free" for a free user', async () => {
+      const { deps, sent } = fakeDeps();
+      const stripe = stripeWith('past_due');
+      const summary = await runBillingFollowUps({
+        stripe,
+        supabase: fakeSupabase({
+          ledgerRows: [discountRow],
+          usage: { ...signUp, onboarding_completed: true },
+          createdAt: '2026-06-01T00:00:00Z',
+        }),
+        deps,
+        now,
+      });
+
+      expect(summary.checkout_recovery_offer).toEqual({ due: 1, sent: 1, skipped: 0, promo_code: null });
+      expect(stripe.promotionCodes.list).not.toHaveBeenCalled();
+      expect(sent[0].html).toContain('https://app.example.com/buy?offer=welcome30');
+      expect(sent[0].text).toContain('Your discount (30% off your first month) is applied again at checkout');
+      expect(sent[0].text).toContain('Free stays free');
+      expect(sent[0].text).not.toMatch(/COMEBACK|half price/i);
+    });
+
+    it('a discounted cart is closed once they have bought something since', async () => {
+      const { deps, sent, skipped } = fakeDeps();
+      await runBillingFollowUps({
+        stripe: stripeWith('past_due'),
+        supabase: fakeSupabase({ ledgerRows: [discountRow], usage: { ...signUp, onboarding_completed: true }, oneOffPurchase: true }),
+        deps,
+        now,
+      });
+      expect(sent).toHaveLength(0);
+      expect(skipped).toEqual([{ key: 'u3:checkout_recovery_offer:cs_intro', reason: 'offer no longer available' }]);
+    });
+
+    it('an in-app link never expires: the last note is still due when a Stripe link of the same age would not be', () => {
+      const later = new Date(t0 + 40 * 24 * 3600 * 1000);
+      const asLedger = (row: typeof trialRow): BillingLedgerRow => ({
+        userId: row.user_id,
+        email: row.email,
+        template: row.template,
+        ref: row.ref,
+        payload: row.payload,
+        sentAt: row.sent_at,
+        resendId: row.resend_id,
+        error: row.error,
+      });
+      expect(selectBillingFollowUps([asLedger(trialRow)], later).map((f) => f.template)).toEqual(['checkout_recovery_offer']);
+      const stripeLink = recoveryRow({ recovery_url: 'https://r/1', plan: 'monthly', recovery_expires_at: Math.floor(t0 / 1000) + 30 * 24 * 3600 });
+      expect(selectBillingFollowUps([asLedger(stripeLink)], later)).toEqual([]);
+    });
   });
 });

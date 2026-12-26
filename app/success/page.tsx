@@ -12,8 +12,11 @@ import {
   isProPassSession,
   offerVariantFromMetadata,
   proPassDaysFromSession,
+  shownOfferVariantFromMetadata,
+  trialDaysFromMetadata,
 } from '@/lib/stripe-webhook';
 import { guaranteeLine } from '@/lib/offer-v2/offer';
+import { formatUsd } from '@/lib/regional-pricing';
 import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { AnalyticsEvents } from '@/lib/analytics/events';
@@ -56,10 +59,16 @@ export default async function Success({ searchParams }: SuccessPageProps) {
     const passEnd = isPass ? await grantPassAfterPayment(session) : null;
     // "Active" only while the pass end is still ahead (not refunded, not lapsed).
     const passActive = !!passEnd && Date.parse(passEnd) > Date.now();
+    // A subscription that started with the free trial: nothing was charged.
+    const trial = trialOnSession(session);
     // The guarantee was promised on the offer_v2 paywall and at Checkout:
-    // repeat it here for a Pro purchase (subscription or pass) made under it.
+    // repeat it here for a Pro purchase (subscription or pass) made under
+    // it. By the paywall the buyer saw, whether or not the experiment
+    // counted them; and never for a trial, which was not promised it
+    // (nothing is charged in the week it covers).
     const showGuarantee =
-      offerVariantFromMetadata(session.metadata).offer_variant === 'offer_v2' &&
+      !trial &&
+      shownOfferVariantFromMetadata(session.metadata) === 'offer_v2' &&
       (isPass || session.mode === 'subscription');
 
     return (
@@ -69,11 +78,11 @@ export default async function Success({ searchParams }: SuccessPageProps) {
             <div className="flex items-center justify-center gap-2">
               <CheckCircle className="h-6 w-6 text-green-600" />
               <CardTitle className="text-xl font-bold">
-                Payment Successful
+                {trial ? 'Your free trial has started' : 'Payment Successful'}
               </CardTitle>
             </div>
             <CardDescription className="text-base">
-              Thank you for your purchase
+              {trial ? 'Nothing was charged today' : 'Thank you for your purchase'}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
@@ -97,6 +106,21 @@ export default async function Success({ searchParams }: SuccessPageProps) {
                   <>
                     <b>{session.metadata?.credits ?? '100'} AI edits</b> have been added to your
                     account. They never expire and are used once your plan&apos;s edits run out.
+                  </>
+                ) : trial ? (
+                  <>
+                    You have full <b>Pro</b> access now. Your {trial.days}-day free trial ends on{' '}
+                    <b>
+                      <PassEndDate iso={trial.endIso} />
+                    </b>
+                    . Your plan starts then and your card is charged
+                    {trial.charge ? (
+                      <>
+                        {' '}
+                        <b>{trial.charge}</b>
+                      </>
+                    ) : null}
+                    . Cancel before then in Settings, under Billing, and you pay nothing.
                   </>
                 ) : (
                   <>
@@ -137,6 +161,36 @@ export default async function Success({ searchParams }: SuccessPageProps) {
       </div>
     );
   }
+}
+
+/**
+ * The free trial a completed session started (lib/trial.ts), or null: when
+ * it ends, which is the first charge, and what the plan costs from then on.
+ * Read from the session itself (the trialing subscription and the price of
+ * its line item), so the page states what Stripe will do, not what the
+ * catalog says today. A trial since cancelled or already converted is not
+ * "started": the page falls back to its ordinary copy.
+ */
+function trialOnSession(session: Stripe.Checkout.Session): { days: number; endIso: string; charge: string | null } | null {
+  if (session.mode !== 'subscription' || session.payment_status !== 'no_payment_required') return null;
+  const days = trialDaysFromMetadata(session.metadata);
+  const subscription = session.subscription;
+  if (days === 0 || !subscription || typeof subscription === 'string') return null;
+  if (subscription.status !== 'trialing' || typeof subscription.trial_end !== 'number') return null;
+  return {
+    days,
+    endIso: new Date(subscription.trial_end * 1000).toISOString(),
+    charge: recurringCharge(session.line_items?.data[0]?.price),
+  };
+}
+
+/** "$29.97 a month", "$237 a year", "$87 every 4 months" (before tax); null when the price is not a known USD recurring one. */
+function recurringCharge(price: Stripe.Price | null | undefined): string | null {
+  const recurring = price?.recurring;
+  if (!price || !recurring || typeof price.unit_amount !== 'number' || price.currency !== 'usd') return null;
+  const count = recurring.interval_count ?? 1;
+  const period = count === 1 ? `a ${recurring.interval}` : `every ${count} ${recurring.interval}s`;
+  return `${formatUsd(price.unit_amount)} ${period}`;
 }
 
 /**

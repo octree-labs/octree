@@ -22,6 +22,7 @@ const REFUSALS = {
   other_offer_used: 'A save discount was already used on your subscription',
   has_discount: 'A discount is already applied to this subscription',
   paused: 'Resume the subscription before applying a discount',
+  trialing: 'Discounts are not available during a free trial',
 } as const;
 
 /**

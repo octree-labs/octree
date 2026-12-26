@@ -1,4 +1,11 @@
-import { DEADLINE_PASS_PRICE, PRO_MONTHLY_EDIT_LIMIT, PRO_PLANS } from '@/data/constants';
+import {
+  CREDIT_PACKS,
+  DEADLINE_PASS_PRICE,
+  EXPORT_SINGLE_PRICE,
+  GENERATE_SINGLE_PRICE,
+  PRO_MONTHLY_EDIT_LIMIT,
+  PRO_PLANS,
+} from '@/data/constants';
 import { formatUsd } from '@/lib/regional-pricing';
 import { WARM_LEAD_OFFER, warmLeadOfferUrl } from '@/lib/checkout-offers';
 import {
@@ -20,7 +27,15 @@ export type { LifecycleEmailContent } from './layout';
  * The scheduled templates: picked by the daily cron from the user's state,
  * at most once per user, rendered from the app URLs alone.
  */
-export const SCHEDULED_LIFECYCLE_TEMPLATES = ['welcome', 'limit_hit', 'day7', 'winback', 'pro_inactive', 'warm_lead_offer'] as const;
+export const SCHEDULED_LIFECYCLE_TEMPLATES = [
+  'welcome',
+  'limit_hit',
+  'day7',
+  'winback',
+  'pro_inactive',
+  'warm_lead_offer',
+  'plan_step_reminder',
+] as const;
 export type ScheduledLifecycleTemplate = (typeof SCHEDULED_LIFECYCLE_TEMPLATES)[number];
 
 /**
@@ -232,24 +247,27 @@ export function warmLeadVariant(reason: string | null | undefined, feature?: str
   return 'export';
 }
 
+/** "30% off your first month": the offer's own label, so the subject can never drift from what checkout applies. */
+const WARM_LEAD_DEAL = WARM_LEAD_OFFER.label;
+
 const WARM_LEAD_COPY: Record<WarmLeadVariant, { subject: string; headline: string; ranInto: string }> = {
   daily_limit: {
-    subject: "You hit the daily AI edit limit — here's 50% off your first month",
+    subject: `You hit the daily AI edit limit — here's ${WARM_LEAD_DEAL}`,
     headline: 'Keep editing past the daily limit',
     ranInto: 'the daily AI edit limit',
   },
   export: {
-    subject: 'Your PDF is one step away — 50% off your first month',
+    subject: `Your PDF is one step away — ${WARM_LEAD_DEAL}`,
     headline: 'Your PDF is one step away',
     ranInto: 'the paywall when exporting your PDF',
   },
   generate: {
-    subject: 'Finish that document — 50% off your first month',
+    subject: `Finish that document — ${WARM_LEAD_DEAL}`,
     headline: 'Finish that document',
     ranInto: 'the end of the free generation',
   },
   ats: {
-    subject: 'Get your resume past the ATS — 50% off your first month',
+    subject: `Get your resume past the ATS — ${WARM_LEAD_DEAL}`,
     headline: 'Get your resume past the ATS',
     ranInto: 'the paywall on the ATS analysis of your resume',
   },
@@ -265,9 +283,14 @@ export interface WarmLeadOfferEmailInput extends LifecycleTemplateInput {
 
 /**
  * To a free user who hit a paywall and did not buy: a personal note with
- * 50% off the first Pro month. The button lands on /buy?offer=welcome50,
- * which applies the WELCOME50 promotion code at checkout
- * (lib/checkout-offers.ts).
+ * the first-purchase discount (WARM_LEAD_OFFER: 30% off the first Pro month,
+ * monthly plan). The button lands on /buy?offer=welcome30 and the checkout
+ * applies the discount itself for a first-time subscriber
+ * (lib/checkout-offers.ts). There is no code to type, so none is printed
+ * (a printed code could be typed into a checkout for another plan), and the
+ * offer has no deadline, so the email claims none. It does say what the
+ * plan costs after the discounted month: the regular price, until
+ * cancelled.
  */
 export function warmLeadOfferEmail(input: WarmLeadOfferEmailInput): LifecycleEmailContent {
   const copy = WARM_LEAD_COPY[warmLeadVariant(input.reason, input.feature)];
@@ -275,7 +298,7 @@ export function warmLeadOfferEmail(input: WarmLeadOfferEmailInput): LifecycleEma
   return renderLifecycleEmail({
     template: 'warm_lead_offer',
     subject: copy.subject,
-    preheader: `${deal.label} of Octree Pro. Code ${deal.promotionCode}.`,
+    preheader: `${deal.label} of Octree Pro, applied at checkout.`,
     eyebrow: `${deal.percentOff}% off Octree Pro`,
     headline: copy.headline,
     subheadline: `${deal.label} of Pro, on the monthly plan.`,
@@ -284,12 +307,67 @@ export function warmLeadOfferEmail(input: WarmLeadOfferEmailInput): LifecycleEma
       p(`If you want to keep going, here's ${deal.percentOff}% off your first month of Pro on the monthly plan (${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, PDF export, no daily cap):`),
       offer(
         `${deal.percentOff}% off your first month`,
-        `Applied automatically. Use code ${deal.promotionCode} at checkout if the discount doesn't show.`,
-        deal.promotionCode
+        'Monthly plan, for first-time subscribers. The button below applies it at checkout; there is no code to type.'
       ),
+      p('After the first month the plan renews at the regular monthly price, shown at checkout, until you cancel. You can cancel anytime in Settings.'),
       p('If something else was in the way, just reply and tell me — one line is enough.'),
     ],
     cta: { label: `Claim ${deal.percentOff}% off`, href: warmLeadOfferUrl(input.appUrl) },
+    unsubscribeUrl: input.unsubscribeUrl,
+  });
+}
+
+export interface PlanStepReminderEmailInput extends LifecycleTemplateInput {
+  /** Days of free trial the plan step offers the reader (lib/trial.ts); 0 or absent for none. */
+  trialDays?: number;
+  /** When they were last on the plan step, in words ("yesterday"); defaults to "recently". */
+  when?: string;
+}
+
+/**
+ * To a sign-up who reached the onboarding plan step and left without
+ * choosing a plan: one note that the account is a step from ready. When the
+ * plan step offers a trial the email says so and says exactly what the
+ * trial is: a card up front, nothing charged until it ends, cancel before
+ * then and pay nothing. No price is quoted, because the plan step shows the
+ * reader's own (regional) price and this email is rendered without it. It
+ * promises no reminder before the trial ends, because the app sends none.
+ */
+export function planStepReminderEmail(input: PlanStepReminderEmailInput): LifecycleEmailContent {
+  const days = typeof input.trialDays === 'number' && input.trialDays > 0 ? Math.floor(input.trialDays) : 0;
+  const trial = days > 0;
+  return renderLifecycleEmail({
+    template: 'plan_step_reminder',
+    subject: trial ? `Your ${days}-day free trial of Octree is waiting` : 'Your Octree account is one step from ready',
+    preheader: trial
+      ? 'Nothing is charged until the trial ends. Cancel before then and you pay nothing.'
+      : 'Choose a plan and you are in the editor.',
+    eyebrow: 'Finish setting up',
+    headline: trial ? `Start with ${days} days free` : 'One step left',
+    subheadline: trial
+      ? 'You signed up and stopped at the plan step. The trial is still there.'
+      : 'You signed up and stopped at the plan step.',
+    blocks: [
+      // "Setting up", not "created": the visit this is dated from may be a
+      // later one than the sign-up.
+      p(`Hi, Basil here. I build Octree. You were setting up your account ${input.when ?? 'recently'} and left at the last step, choosing a plan, so you have not seen the editor yet.`),
+      ...(trial
+        ? [
+            p(`The Monthly and Annual plans start with ${days} days free. This is how the trial works:`),
+            steps([
+              { title: 'Today', body: p('You enter a card and get full Pro access. Nothing is charged.') },
+              { title: `During the ${days} days`, body: p('Cancel in Settings, under Billing, and you pay nothing.') },
+              {
+                title: `After ${days} days`,
+                body: p('The plan you picked starts and your card is charged its price. The plan page shows that price before you confirm.'),
+              },
+            ]),
+          ]
+        : [p('Choose a plan and you are in. The plan page shows each price before you confirm, and you can cancel anytime in Settings.')]),
+      p(`Pro is ${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, PDF and ZIP export, and Generate (a full document from a prompt).`),
+      p('If something on that page put you off, the price, a missing plan, a question it did not answer, reply and tell me. I read every one.'),
+    ],
+    cta: { label: trial ? `Start ${days}-day free trial` : 'Choose a plan', href: `${input.appUrl}/onboarding` },
     unsubscribeUrl: input.unsubscribeUrl,
   });
 }
@@ -301,6 +379,7 @@ export const LIFECYCLE_EMAILS: Record<ScheduledLifecycleTemplate, (input: Lifecy
   winback: winbackEmail,
   pro_inactive: proInactiveEmail,
   warm_lead_offer: warmLeadOfferEmail,
+  plan_step_reminder: planStepReminderEmail,
 };
 
 /**
@@ -410,7 +489,12 @@ export function paymentFailedReminderEmail(input: PaymentFailedEmailInput): Life
 }
 
 export interface CheckoutRecoveryEmailInput {
-  /** Stripe's recovery URL: reopens the expired Checkout Session. */
+  /**
+   * Where the button goes: Stripe's recovery URL, which reopens the expired
+   * Checkout Session, or, for a cart with an introductory offer (`trialDays`
+   * / `offerLabel`), the in-app page that offers it again
+   * (lib/lifecycle/billing-recovery.ts `introOfferReturnPath`).
+   */
   recoveryUrl: string;
   /** What was in the cart (`metadata.plan`), for the copy. */
   plan: string | null;
@@ -418,10 +502,45 @@ export interface CheckoutRecoveryEmailInput {
   currency: string | null;
   /** Promotion code to mention (the offer email); null means no offer. */
   promoCode: string | null;
+  /**
+   * Days of free trial the abandoned checkout carried (`metadata.trial_days`);
+   * 0 or absent for none. A trial cart totals 0 at checkout, so its amount
+   * is never quoted: the copy names the plan and the trial instead. The
+   * sender has checked the trial is still the reader's to start.
+   */
+  trialDays?: number | null;
+  /**
+   * The first-purchase discount the abandoned checkout carried, in words
+   * ("30% off your first month"); null or absent for none. Its total is the
+   * discounted first payment, so the amount is not quoted as the plan's
+   * price: the copy names the discount and says what follows it. The sender
+   * has checked the reader is still a first-time buyer.
+   */
+  offerLabel?: string | null;
+  /**
+   * Whether the reader can use Octree without paying. False for a sign-up
+   * behind the onboarding paywall, who has no free plan to fall back on:
+   * the "free stays free" line is then left out. Defaults to true.
+   */
+  hasFreePlan?: boolean;
   unsubscribeUrl: string;
 }
 
-function cartLabel(input: Pick<CheckoutRecoveryEmailInput, 'plan' | 'amountCents' | 'currency'>): string {
+function cartTrialDays(input: Pick<CheckoutRecoveryEmailInput, 'trialDays'>): number {
+  return typeof input.trialDays === 'number' && input.trialDays > 0 ? Math.floor(input.trialDays) : 0;
+}
+
+function cartLabel(
+  input: Pick<CheckoutRecoveryEmailInput, 'plan' | 'amountCents' | 'currency' | 'trialDays' | 'offerLabel'>
+): string {
+  const trialDays = cartTrialDays(input);
+  if (trialDays > 0) {
+    return input.plan === 'annual'
+      ? `Octree Pro annual with a ${trialDays}-day free trial`
+      : `Octree Pro monthly with a ${trialDays}-day free trial`;
+  }
+  // The first-purchase discount is for the monthly plan only (lib/checkout-offers.ts).
+  if (input.offerLabel) return `Octree Pro monthly with ${input.offerLabel}`;
   const amount = formatMoney(input.amountCents, input.currency);
   switch (input.plan) {
     case 'monthly':
@@ -429,13 +548,13 @@ function cartLabel(input: Pick<CheckoutRecoveryEmailInput, 'plan' | 'amountCents
     case 'annual':
       return `Octree Pro annual (${amount ?? PRO_PLANS.annual.price}/year)`;
     case 'semester':
-      return `the Octree semester pass (${amount ?? PRO_PLANS.semester.price} for 4 months)`;
+      return `the Octree Pro semester plan (${amount ?? PRO_PLANS.semester.price} every 4 months)`;
     case 'credits_100':
-      return `100 AI edits (${amount ?? '$5'})`;
+      return `100 AI edits (${amount ?? CREDIT_PACKS.credits_100.price})`;
     case 'generate_single':
-      return `one document generation (${amount ?? '$2.99'})`;
+      return `one document generation (${amount ?? GENERATE_SINGLE_PRICE.price})`;
     case 'export_single':
-      return `export for one document (${amount ?? '$4.99'})`;
+      return `export for one document (${amount ?? EXPORT_SINGLE_PRICE.price})`;
     case 'deadline_pass':
       return `the Octree Deadline Pass (${DEADLINE_PASS_PRICE.days} days of Pro, ${amount ?? DEADLINE_PASS_PRICE.price} once)`;
     default:
@@ -443,8 +562,14 @@ function cartLabel(input: Pick<CheckoutRecoveryEmailInput, 'plan' | 'amountCents
   }
 }
 
+/** A cart with an introductory offer: its button goes back into the app, not to a reopened Stripe session. */
+function hasIntroOffer(input: Pick<CheckoutRecoveryEmailInput, 'trialDays' | 'offerLabel'>): boolean {
+  return cartTrialDays(input) > 0 || !!input.offerLabel;
+}
+
 export function checkoutRecoveryEmail(input: CheckoutRecoveryEmailInput): LifecycleEmailContent {
   const cart = cartLabel(input);
+  const trialDays = cartTrialDays(input);
   return renderLifecycleEmail({
     template: 'checkout_recovery',
     subject: 'Your Octree checkout is still open',
@@ -453,18 +578,48 @@ export function checkoutRecoveryEmail(input: CheckoutRecoveryEmailInput): Lifecy
     headline: 'Your checkout is still open',
     subheadline: 'Nothing was charged. The button below picks up where you left off.',
     blocks: [
-      p(`Basil here. You started checking out for ${cart} and did not finish. No problem; the link below reopens the same checkout, nothing was charged.`),
+      p(
+        hasIntroOffer(input)
+          ? `Basil here. You started checking out for ${cart} and did not finish. No problem; nothing was charged, and the link below takes you back to it.`
+          : `Basil here. You started checking out for ${cart} and did not finish. No problem; the link below reopens the same checkout, nothing was charged.`
+      ),
       facts([['In your cart', cart]]),
       p(
         input.plan === 'deadline_pass'
           ? `The pass is ${DEADLINE_PASS_PRICE.days} days of Pro: ${PRO_MONTHLY_EDIT_LIMIT} AI edits, PDF and ZIP export, and Generate (a full document from a prompt). One payment; nothing renews.`
-          : `Pro is ${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, PDF and ZIP export, and Generate (a full document from a prompt). Cancel anytime.`
+          : trialDays > 0
+            ? `The ${trialDays}-day free trial is still yours: nothing is charged until it ends, and cancelling before then (Settings, then Billing) costs nothing. Pro is ${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, PDF and ZIP export, and Generate (a full document from a prompt).`
+            : input.offerLabel
+              ? `Your discount (${input.offerLabel}) is applied again at checkout. After that the plan renews at the regular monthly price, shown at checkout, until you cancel. Pro is ${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, PDF and ZIP export, and Generate (a full document from a prompt).`
+              : `Pro is ${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, PDF and ZIP export, and Generate (a full document from a prompt). Cancel anytime.`
       ),
       p('If something stopped you, a price, a missing feature, a card that would not go through, reply to this email and tell me. I read every one.'),
     ],
     cta: { label: 'Finish checkout', href: input.recoveryUrl },
     unsubscribeUrl: input.unsubscribeUrl,
   });
+}
+
+/**
+ * The closing line of the plain (no promotion code) last note. "Free stays
+ * free" is only said to a reader who has a free plan: a sign-up behind the
+ * onboarding paywall has none.
+ */
+function lastNote(input: CheckoutRecoveryEmailInput): string {
+  const free = input.hasFreePlan === false ? '' : 'Free stays free: 5 AI edits a day, unlimited compiles. ';
+  const trialDays = cartTrialDays(input);
+  if (input.plan === 'deadline_pass') {
+    return `${free}The pass is for one deadline: ${DEADLINE_PASS_PRICE.days} days of Pro, one payment, nothing renews.`;
+  }
+  if (trialDays > 0) {
+    return `${free}The ${trialDays}-day free trial is still yours: nothing is charged until it ends, and cancelling before then costs nothing.`;
+  }
+  if (input.offerLabel) {
+    return `${free}Your discount (${input.offerLabel}) is applied again at checkout; after that the plan renews at the regular monthly price until you cancel.`;
+  }
+  return free
+    ? `${free}Pro is for when you reach for the AI a lot.`
+    : `Pro is ${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, PDF and ZIP export, and Generate (a full document from a prompt). Cancel anytime.`;
 }
 
 export function checkoutRecoveryOfferEmail(input: CheckoutRecoveryEmailInput): LifecycleEmailContent {
@@ -476,12 +631,12 @@ export function checkoutRecoveryOfferEmail(input: CheckoutRecoveryEmailInput): L
         p('The link below reopens your checkout with the code ready to apply (or type it into the promotion code box). It is the same discount I offer people who are about to cancel, so this is as low as it goes.'),
       ]
     : [
-        p(`Basil here. One last note about the ${cart} checkout you left open. The link below reopens it; nothing was charged.`),
         p(
-          input.plan === 'deadline_pass'
-            ? `Free stays free: 5 AI edits a day, unlimited compiles. The pass is for one deadline: ${DEADLINE_PASS_PRICE.days} days of Pro, one payment, nothing renews.`
-            : 'Free stays free: 5 AI edits a day, unlimited compiles. Pro is for when you reach for the AI a lot.'
+          hasIntroOffer(input)
+            ? `Basil here. One last note about the checkout you left open for ${cart}. The link below takes you back to it; nothing was charged.`
+            : `Basil here. One last note about the ${cart} checkout you left open. The link below reopens it; nothing was charged.`
         ),
+        p(lastNote(input)),
       ];
   return renderLifecycleEmail({
     template: 'checkout_recovery_offer',

@@ -14,7 +14,13 @@ const mocks = vi.hoisted(() => ({
   resolveStripeCustomer: vi.fn(),
   captureEvent: vi.fn(),
   captureException: vi.fn(),
-  ensureOfferPromotionCode: vi.fn(),
+  ensureOfferCoupon: vi.fn(),
+  retireLegacyPromotionCodesOnce: vi.fn(),
+  // The Stripe customer's subscriptions, read to decide "first-time buyer".
+  subscriptionsList: vi.fn(),
+  // The purchase ledgers (service role): from(table).select().eq().limit().
+  adminFrom: vi.fn(),
+  ledgerLimit: vi.fn(),
   // The export_single ownership read: from('projects').select().eq().eq().maybeSingle().
   projectMaybeSingle: vi.fn(),
   projectEq: vi.fn(),
@@ -25,7 +31,12 @@ const mocks = vi.hoisted(() => ({
 
 
 vi.mock('@/lib/checkout-offers-stripe', () => ({
-  ensureOfferPromotionCode: mocks.ensureOfferPromotionCode,
+  ensureOfferCoupon: mocks.ensureOfferCoupon,
+  retireLegacyPromotionCodesOnce: mocks.retireLegacyPromotionCodesOnce,
+}));
+
+vi.mock('@/lib/supabase/admin', () => ({
+  createAdminClient: () => ({ from: mocks.adminFrom }),
 }));
 
 const requestHeaders = vi.hoisted(() => ({
@@ -46,7 +57,10 @@ vi.mock('@/lib/supabase/server', () => ({
 }));
 
 vi.mock('@/lib/stripe', () => ({
-  stripe: { checkout: { sessions: { create: mocks.sessionsCreate } } },
+  stripe: {
+    checkout: { sessions: { create: mocks.sessionsCreate } },
+    subscriptions: { list: mocks.subscriptionsList },
+  },
 }));
 
 vi.mock('@/lib/stripe-prices', async (importOriginal) => ({
@@ -64,8 +78,50 @@ vi.mock('@/lib/posthog-server', () => ({
 }));
 
 import { POST } from '@/app/api/checkout-session/route';
+import { trialCheckoutMessage } from '@/lib/checkout-plans';
+import { TRIAL_UNAVAILABLE_MESSAGE } from '@/lib/trial';
 
 const user = { id: 'user-1', email: 'payer@example.com' };
+
+/** A user_usage row of an account that has never bought anything and is still on the onboarding plan step. */
+function freshRow(fields: Record<string, unknown> = {}) {
+  return {
+    is_pro: false,
+    subscription_status: 'inactive',
+    stripe_customer_id: null,
+    stripe_subscription_id: null,
+    current_period_end: null,
+    pro_until: null,
+    edit_credits: 0,
+    generation_credits: 0,
+    onboarding_completed: false,
+    offer_variant: null,
+    ...fields,
+  };
+}
+
+/** Every user_usage read of the route answers `row`. */
+function usageRow(row: Record<string, unknown> | null) {
+  mocks.from.mockImplementation((table: string) =>
+    table === 'user_usage'
+      ? { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: row, error: null }) }) }) }
+      : undefined
+  );
+}
+
+// Before each describe's own beforeEach: no leftover user_usage row from the
+// previous test, an offer coupon that resolves, empty purchase ledgers, and
+// a Stripe customer without subscriptions.
+beforeEach(() => {
+  mocks.from.mockReset();
+  mocks.ensureOfferCoupon.mockImplementation(async (offer: string) =>
+    offer === 'welcome50' ? 'first-month-50' : 'octree-first-month-30'
+  );
+  mocks.retireLegacyPromotionCodesOnce.mockResolvedValue(undefined);
+  mocks.subscriptionsList.mockResolvedValue({ data: [] });
+  mocks.adminFrom.mockImplementation(() => ({ select: () => ({ eq: () => ({ limit: mocks.ledgerLimit }) }) }));
+  mocks.ledgerLimit.mockResolvedValue({ data: [], error: null });
+});
 
 function post(body: unknown) {
   return new Request('http://localhost/api/checkout-session', {
@@ -81,11 +137,10 @@ describe('POST /api/checkout-session analytics', () => {
     mocks.getOrCreatePrice.mockResolvedValue('price_123');
     mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_1' });
     mocks.sessionsCreate.mockResolvedValue({ id: 'cs_test_1', url: 'https://checkout.stripe.com/c/cs_test_1' });
-    mocks.ensureOfferPromotionCode.mockResolvedValue('promo_welcome');
   });
 
   it('captures checkout_started for the user with the plan, source and session', async () => {
-    const response = await POST(post({ plan: 'monthly', source: 'toolbar', withTrial: true }));
+    const response = await POST(post({ plan: 'monthly', source: 'toolbar' }));
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('https://checkout.stripe.com/c/cs_test_1');
@@ -94,21 +149,32 @@ describe('POST /api/checkout-session analytics', () => {
       plan: 'monthly',
       source: 'toolbar',
       entry: undefined,
-      with_trial: true,
+      with_trial: false,
       mode: 'subscription',
       price_lookup_key: 'octree_pro_monthly',
       price_tier: 'standard',
       country: null,
       session_id: 'cs_test_1',
       captured: 'server',
-      offer_variant: 'control',
+      // No stored arm: the experiment never assigned this account, so the
+      // sale is not counted in either arm.
+      offer_variant: 'unassigned',
     });
-    // No offer asked for: Stripe is not asked about one and the session keeps the promo box.
-    expect(mocks.ensureOfferPromotionCode).not.toHaveBeenCalled();
+    // No introductory offer asked for: no coupon, no ledger read, no look at
+    // the customer's subscriptions, and the session keeps the promo box.
+    expect(mocks.ensureOfferCoupon).not.toHaveBeenCalled();
+    expect(mocks.adminFrom).not.toHaveBeenCalled();
+    expect(mocks.subscriptionsList).not.toHaveBeenCalled();
     const params = mocks.sessionsCreate.mock.calls[0][0];
     expect(params.allow_promotion_codes).toBe(true);
     expect(params.discounts).toBeUndefined();
     expect(params.metadata.offer).toBeUndefined();
+    expect(params.subscription_data).not.toHaveProperty('trial_period_days');
+  });
+
+  it('switches the WELCOME50 promotion code off from every checkout, offer or not', async () => {
+    await POST(post({ plan: 'credits_100', source: 'paywall' }));
+    expect(mocks.retireLegacyPromotionCodesOnce).toHaveBeenCalledTimes(1);
   });
 
   it('tags checkout_started from the onboarding paywall and continues /success to the next page', async () => {
@@ -249,27 +315,152 @@ describe('POST /api/checkout-session offers', () => {
     vi.clearAllMocks();
     mocks.getUser.mockResolvedValue({ data: { user }, error: null });
     mocks.getOrCreatePrice.mockResolvedValue('price_123');
-    mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_1' });
+    mocks.resolveStripeCustomer.mockResolvedValue(null);
     mocks.sessionsCreate.mockResolvedValue({ id: 'cs_test_1', url: 'https://checkout.stripe.com/c/cs_test_1' });
-    mocks.ensureOfferPromotionCode.mockResolvedValue('promo_welcome');
+    // A free user from before the onboarding paywall who has never bought anything.
+    usageRow(freshRow({ onboarding_completed: true }));
   });
 
-  it('applies a valid offer as a discount and records it', async () => {
-    const response = await POST(post({ plan: 'monthly', source: 'buy', offer: 'welcome50' }));
-    expect(response.status).toBe(200);
-    expect(mocks.ensureOfferPromotionCode).toHaveBeenCalledWith('welcome50', expect.anything());
+  /** The session opened at full price, with the promotion-code box and no trace of the offer. */
+  function expectFullPrice() {
     expect(mocks.sessionsCreate).toHaveBeenCalledTimes(1);
     const params = mocks.sessionsCreate.mock.calls[0][0];
-    expect(params.discounts).toEqual([{ promotion_code: 'promo_welcome' }]);
+    expect(params.discounts).toBeUndefined();
+    expect(params.allow_promotion_codes).toBe(true);
+    expect(params.metadata.offer).toBeUndefined();
+  }
+
+  it('applies a valid offer for a first-time buyer as a coupon on the session, and records it', async () => {
+    const response = await POST(post({ plan: 'monthly', source: 'buy', offer: 'welcome30' }));
+    expect(response.status).toBe(200);
+    expect(mocks.ensureOfferCoupon).toHaveBeenCalledWith('welcome30', expect.anything());
+    expect(mocks.sessionsCreate).toHaveBeenCalledTimes(1);
+    const params = mocks.sessionsCreate.mock.calls[0][0];
+    // The coupon itself, put there by the server: no promotion code exists to type elsewhere.
+    expect(params.discounts).toEqual([{ coupon: 'octree-first-month-30' }]);
     // Stripe refuses both at once.
     expect(params).not.toHaveProperty('allow_promotion_codes');
-    expect(params.metadata).toMatchObject({ offer: 'welcome50', plan: 'monthly', source: 'buy' });
-    expect(params.subscription_data.metadata).toMatchObject({ offer: 'welcome50' });
+    expect(params.metadata).toMatchObject({ offer: 'welcome30', plan: 'monthly', source: 'buy' });
+    expect(params.subscription_data.metadata).toMatchObject({ offer: 'welcome30' });
+    expect(params.subscription_data).not.toHaveProperty('trial_period_days');
     expect(mocks.captureEvent).toHaveBeenCalledWith(
       'user-1',
       'checkout_started',
-      expect.objectContaining({ plan: 'monthly', offer: 'welcome50', offer_applied: true })
+      expect.objectContaining({ plan: 'monthly', offer: 'welcome30', offer_applied: true, with_trial: false })
     );
+  });
+
+  it('honours welcome50 from a link in an email sent before the offer changed, on its own coupon', async () => {
+    const response = await POST(post({ plan: 'monthly', source: 'buy', offer: 'welcome50' }));
+    expect(response.status).toBe(200);
+    expect(mocks.sessionsCreate.mock.calls[0][0].discounts).toEqual([{ coupon: 'first-month-50' }]);
+  });
+
+  it('applies a link’s offer to a first-time buyer even with the in-app offer switched off', async () => {
+    vi.stubEnv('FIRST_PURCHASE_OFFER_ENABLED', 'false');
+    try {
+      await POST(post({ plan: 'monthly', source: 'buy', offer: 'welcome30' }));
+      expect(mocks.sessionsCreate.mock.calls[0][0].discounts).toEqual([{ coupon: 'octree-first-month-30' }]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ['a stored Stripe customer', { stripe_customer_id: 'cus_old' }],
+    ['a stored subscription', { stripe_subscription_id: 'sub_old' }],
+    ['a cancelled subscription', { subscription_status: 'canceled' }],
+    ['a stale is_pro flag', { is_pro: true }],
+    ['a Deadline Pass, even one that has ended', { pro_until: '2026-01-01T00:00:00Z' }],
+    ['purchased edit credits', { edit_credits: 40 }],
+    ['a purchased generation', { generation_credits: 1 }],
+  ])('opens at full price for someone who has bought before (%s)', async (_label, fields) => {
+    usageRow(freshRow({ onboarding_completed: true, ...fields }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const response = await POST(post({ plan: 'monthly', source: 'buy', offer: 'welcome30' }));
+
+    expect(response.status).toBe(200);
+    expectFullPrice();
+    expect(mocks.captureEvent).toHaveBeenCalledWith(
+      'user-1',
+      'checkout_started',
+      expect.objectContaining({ offer: undefined, offer_applied: false })
+    );
+    warn.mockRestore();
+  });
+
+  it('opens at full price when a one-off purchase is on record in the ledgers', async () => {
+    mocks.ledgerLimit.mockResolvedValue({ data: [{ id: 'purchase_1' }], error: null });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
+    expectFullPrice();
+    warn.mockRestore();
+  });
+
+  it('opens at full price when the ledgers cannot be read (fails closed, never blocks the sale)', async () => {
+    mocks.ledgerLimit.mockResolvedValue({ data: null, error: { message: 'db down' } });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
+    expectFullPrice();
+    warn.mockRestore();
+    error.mockRestore();
+  });
+
+  it('opens at full price when there is no user_usage row to judge by', async () => {
+    usageRow(null);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
+    expectFullPrice();
+    warn.mockRestore();
+  });
+
+  describe('with a Stripe customer on file', () => {
+    beforeEach(() => mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_1' }));
+
+    it('opens at full price when that customer has had an Octree subscription, whatever our row says', async () => {
+      mocks.subscriptionsList.mockResolvedValue({
+        data: [{ id: 'sub_1', status: 'canceled', metadata: { app: 'octree', user_id: 'user-1' } }],
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
+
+      expect(mocks.subscriptionsList).toHaveBeenCalledWith({ customer: 'cus_1', status: 'all', limit: 100 });
+      expectFullPrice();
+      warn.mockRestore();
+    });
+
+    it('still discounts a customer of the other product on the shared Stripe account: a first-time buyer here', async () => {
+      mocks.subscriptionsList.mockResolvedValue({
+        data: [{ id: 'sub_other', status: 'active', metadata: { app: 'another-product', user_id: 'someone' } }],
+      });
+
+      expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
+
+      const params = mocks.sessionsCreate.mock.calls[0][0];
+      expect(params.discounts).toEqual([{ coupon: 'octree-first-month-30' }]);
+      expect(params.customer).toBe('cus_1');
+    });
+
+    it('keeps the discount when the subscription history cannot be read (our tables already said first-time)', async () => {
+      mocks.subscriptionsList.mockRejectedValue(new Error('stripe down'));
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      expect((await POST(post({ plan: 'monthly', offer: 'welcome30' }))).status).toBe(200);
+
+      expect(mocks.sessionsCreate.mock.calls[0][0].discounts).toEqual([{ coupon: 'octree-first-month-30' }]);
+      error.mockRestore();
+    });
+
+    it('does not look at Stripe for someone our tables already rule out', async () => {
+      usageRow(freshRow({ onboarding_completed: true, stripe_customer_id: 'cus_1' }));
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await POST(post({ plan: 'monthly', offer: 'welcome30' }));
+      expect(mocks.subscriptionsList).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
   });
 
   it('refuses an unknown offer with a 400', async () => {
@@ -280,28 +471,28 @@ describe('POST /api/checkout-session offers', () => {
   });
 
   it('ignores an offer for a plan it does not cover (the credit pack)', async () => {
-    const response = await POST(post({ plan: 'credits_100', offer: 'welcome50' }));
+    const response = await POST(post({ plan: 'credits_100', offer: 'welcome30' }));
     expect(response.status).toBe(200);
-    expect(mocks.ensureOfferPromotionCode).not.toHaveBeenCalled();
+    expect(mocks.ensureOfferCoupon).not.toHaveBeenCalled();
     const params = mocks.sessionsCreate.mock.calls[0][0];
     expect(params.discounts).toBeUndefined();
     expect(params.allow_promotion_codes).toBe(true);
     expect(mocks.captureEvent.mock.calls[0][2]).not.toHaveProperty('offer');
   });
 
-  it('falls back to a full-price checkout when Stripe refuses the promotion code', async () => {
-    const refused = Object.assign(new Error('This promotion code cannot be redeemed because it is only for first-time customers.'), {
+  it('falls back to a full-price checkout when Stripe refuses the coupon', async () => {
+    const refused = Object.assign(new Error('Coupon expired: octree-first-month-30'), {
       type: 'StripeInvalidRequestError',
-      code: 'promotion_code_customer_not_first_time',
+      code: 'coupon_expired',
       statusCode: 400,
     });
     mocks.sessionsCreate.mockRejectedValueOnce(refused);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    const response = await POST(post({ plan: 'monthly', source: 'buy', offer: 'welcome50' }));
+    const response = await POST(post({ plan: 'monthly', source: 'buy', offer: 'welcome30' }));
     expect(response.status).toBe(200);
     expect(mocks.sessionsCreate).toHaveBeenCalledTimes(2);
-    expect(mocks.sessionsCreate.mock.calls[0][0].discounts).toEqual([{ promotion_code: 'promo_welcome' }]);
+    expect(mocks.sessionsCreate.mock.calls[0][0].discounts).toEqual([{ coupon: 'octree-first-month-30' }]);
     const retry = mocks.sessionsCreate.mock.calls[1][0];
     expect(retry.discounts).toBeUndefined();
     expect(retry.allow_promotion_codes).toBe(true);
@@ -315,20 +506,25 @@ describe('POST /api/checkout-session offers', () => {
     warn.mockRestore();
   });
 
-  it('opens a plain checkout when the promotion code cannot be ensured', async () => {
-    mocks.ensureOfferPromotionCode.mockResolvedValueOnce(null);
+  it('opens a plain checkout when the coupon cannot be ensured', async () => {
+    mocks.ensureOfferCoupon.mockResolvedValueOnce(null);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const response = await POST(post({ plan: 'monthly', offer: 'welcome50' }));
+    const response = await POST(post({ plan: 'monthly', offer: 'welcome30' }));
     expect(response.status).toBe(200);
     expect(mocks.sessionsCreate).toHaveBeenCalledTimes(1);
     expect(mocks.sessionsCreate.mock.calls[0][0].discounts).toBeUndefined();
     warn.mockRestore();
   });
 
-  it.each(['annual', 'semester'] as const)('opens a plain %s checkout (no 400) when the offer is monthly only', async (plan) => {
-    const response = await POST(post({ plan, source: 'buy', offer: 'welcome50' }));
+  it.each([
+    ['annual', 'welcome30'],
+    ['semester', 'welcome30'],
+    ['annual', 'welcome50'],
+    ['semester', 'welcome50'],
+  ] as const)('opens a plain %s checkout (no 400) for %s: the offer is monthly only', async (plan, offer) => {
+    const response = await POST(post({ plan, source: 'buy', offer }));
     expect(response.status).toBe(200);
-    expect(mocks.ensureOfferPromotionCode).not.toHaveBeenCalled();
+    expect(mocks.ensureOfferCoupon).not.toHaveBeenCalled();
     const params = mocks.sessionsCreate.mock.calls[0][0];
     expect(params.discounts).toBeUndefined();
     expect(params.allow_promotion_codes).toBe(true);
@@ -342,14 +538,14 @@ describe('POST /api/checkout-session offers', () => {
     ['api', { type: 'StripeAPIError', statusCode: 500 }],
   ])('does not retry without the discount on a Stripe %s error', async (_label, fields) => {
     mocks.sessionsCreate.mockRejectedValueOnce(Object.assign(new Error('nope'), fields));
-    const response = await POST(post({ plan: 'monthly', offer: 'welcome50' }));
+    const response = await POST(post({ plan: 'monthly', offer: 'welcome30' }));
     expect(response.status).not.toBe(200);
     expect(mocks.sessionsCreate).toHaveBeenCalledTimes(1);
   });
 
   it('does not retry a non-Stripe-validation failure', async () => {
     mocks.sessionsCreate.mockRejectedValueOnce(new Error('stripe down'));
-    const response = await POST(post({ plan: 'monthly', offer: 'welcome50' }));
+    const response = await POST(post({ plan: 'monthly', offer: 'welcome30' }));
     expect(response.status).toBe(500);
     expect(mocks.sessionsCreate).toHaveBeenCalledTimes(1);
   });
@@ -364,7 +560,6 @@ describe('POST /api/checkout-session export_single', () => {
     mocks.getOrCreatePrice.mockResolvedValue('price_export');
     mocks.resolveStripeCustomer.mockResolvedValue(null);
     mocks.sessionsCreate.mockResolvedValue({ id: 'cs_export_1', url: 'https://checkout.stripe.com/c/cs_export_1' });
-    mocks.ensureOfferPromotionCode.mockResolvedValue('promo_welcome');
     const chain = { eq: mocks.projectEq, maybeSingle: mocks.projectMaybeSingle };
     mocks.projectEq.mockReturnValue(chain);
     mocks.from.mockImplementation((table: string) =>
@@ -377,7 +572,7 @@ describe('POST /api/checkout-session export_single', () => {
   });
 
   it("checks the project is the user's, then opens a payment session that unlocks it", async () => {
-    const response = await POST(post({ plan: 'export_single', projectId, source: 'paywall', offer: 'welcome50' }));
+    const response = await POST(post({ plan: 'export_single', projectId, source: 'paywall', offer: 'welcome30' }));
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('https://checkout.stripe.com/c/cs_export_1');
@@ -385,8 +580,8 @@ describe('POST /api/checkout-session export_single', () => {
     expect(mocks.projectEq).toHaveBeenCalledWith('id', projectId);
     expect(mocks.projectEq).toHaveBeenCalledWith('user_id', 'user-1');
     expect(mocks.getOrCreatePrice).toHaveBeenCalledWith('octree_export_single', expect.anything(), 'standard');
-    // The offer is dropped: no promotion code lookup, no discount.
-    expect(mocks.ensureOfferPromotionCode).not.toHaveBeenCalled();
+    // The offer is dropped: no coupon lookup, no discount.
+    expect(mocks.ensureOfferCoupon).not.toHaveBeenCalled();
 
     const params = mocks.sessionsCreate.mock.calls[0][0];
     expect(params.mode).toBe('payment');
@@ -397,7 +592,9 @@ describe('POST /api/checkout-session export_single', () => {
       plan: 'export_single',
       source: 'paywall',
       export_project_id: projectId,
+      // The paywall shown (control), and that the experiment did not assign it.
       offer_variant: 'control',
+      offer_enrolled: '0',
     });
     expect(params.payment_intent_data.metadata).toEqual(params.metadata);
     expect(params.success_url).toBe(`https://app.example.com/projects/${projectId}?export=unlocked`);
@@ -556,10 +753,44 @@ describe('POST /api/checkout-session onboarding-offer-v2 and the Deadline Pass',
     storedRow({ offer_variant: 'offer_v2' });
   });
 
-  it('never evaluates the flag: a user with no stored arm checks out as control', async () => {
+  it('never evaluates the flag: a user with no stored arm checks out as control, and is counted in neither arm', async () => {
     storedRow({ offer_variant: null });
     await POST(post({ plan: 'annual', source: 'onboarding' }));
-    expect(mocks.sessionsCreate.mock.calls[0][0].metadata.offer_variant).toBe('control');
+    // What they were shown stays on the Stripe objects (/success reads it)...
+    expect(mocks.sessionsCreate.mock.calls[0][0].metadata).toMatchObject({ offer_variant: 'control', offer_enrolled: '0' });
+    // ...and analytics does not put them in the control arm.
+    expect(mocks.captureEvent).toHaveBeenCalledWith(
+      'user-1',
+      'checkout_started',
+      expect.objectContaining({ offer_variant: 'unassigned' })
+    );
+  });
+
+  it('counts an account the experiment assigned to control as control', async () => {
+    storedRow({ offer_variant: 'control' });
+    await POST(post({ plan: 'annual', source: 'onboarding' }));
+    expect(mocks.sessionsCreate.mock.calls[0][0].metadata).toMatchObject({ offer_variant: 'control', offer_enrolled: '1' });
+    expect(mocks.captureEvent).toHaveBeenCalledWith(
+      'user-1',
+      'checkout_started',
+      expect.objectContaining({ offer_variant: 'control' })
+    );
+  });
+
+  it('a forced arm (NEXT_PUBLIC_OFFER_V2) is shown to everyone and counted for no one', async () => {
+    vi.stubEnv('NEXT_PUBLIC_OFFER_V2', 'on');
+    try {
+      storedRow({ offer_variant: 'control' });
+      await POST(post({ plan: 'annual', source: 'onboarding' }));
+      expect(mocks.sessionsCreate.mock.calls[0][0].metadata).toMatchObject({ offer_variant: 'offer_v2', offer_enrolled: '0' });
+      expect(mocks.captureEvent).toHaveBeenCalledWith(
+        'user-1',
+        'checkout_started',
+        expect.objectContaining({ offer_variant: 'unassigned' })
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('tags offer_v2 on the metadata and checkout_started, and shows the guarantee on Checkout', async () => {
@@ -567,9 +798,12 @@ describe('POST /api/checkout-session onboarding-offer-v2 and the Deadline Pass',
 
     expect(response.status).toBe(200);
     const params = mocks.sessionsCreate.mock.calls[0][0];
-    expect(params.metadata.offer_variant).toBe('offer_v2');
+    expect(params.metadata).toMatchObject({ offer_variant: 'offer_v2', offer_enrolled: '1' });
     expect(params.subscription_data.metadata.offer_variant).toBe('offer_v2');
     expect(params.custom_text.submit.message).toMatch(/^7-day money-back guarantee: .*basil@useoctree\.com/);
+    // The guarantee has one condition and the Checkout page states it.
+    expect(params.custom_text.submit.message).toMatch(/doesn't get your document compiling within 7 days/);
+    expect(params.custom_text.submit.message).not.toMatch(/no questions asked/i);
     expect(mocks.captureEvent).toHaveBeenCalledWith(
       'user-1',
       'checkout_started',
@@ -612,6 +846,175 @@ describe('POST /api/checkout-session onboarding-offer-v2 and the Deadline Pass',
     });
     const response = await POST(post({ plan: 'deadline_pass', source: 'paywall' }));
     expect(response.status).toBe(409);
+    expect(mocks.sessionsCreate).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/checkout-session free trial', () => {
+  const trialBody = (plan: string, extra: Record<string, unknown> = {}) => ({
+    plan,
+    source: 'onboarding',
+    onboardingPaywall: true,
+    withTrial: true,
+    ...extra,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getUser.mockResolvedValue({ data: { user }, error: null });
+    mocks.getOrCreatePrice.mockResolvedValue('price_123');
+    mocks.resolveStripeCustomer.mockResolvedValue(null);
+    mocks.sessionsCreate.mockResolvedValue({ id: 'cs_trial_1', url: 'https://checkout.stripe.com/c/cs_trial_1' });
+    // A new sign-up on the plan step who has never bought anything.
+    usageRow(freshRow());
+  });
+
+  async function expectRefused(body: Record<string, unknown>) {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const response = await POST(post(body));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: TRIAL_UNAVAILABLE_MESSAGE, code: 'trial_unavailable' });
+    // Nobody who was promised a free week is handed a page that charges today.
+    expect(mocks.sessionsCreate).not.toHaveBeenCalled();
+    expect(mocks.captureEvent).not.toHaveBeenCalled();
+    warn.mockRestore();
+  }
+
+  it.each(['monthly', 'annual'] as const)('starts a 7-day trial on %s for a first-time buyer on the plan step', async (plan) => {
+    const response = await POST(post(trialBody(plan)));
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('https://checkout.stripe.com/c/cs_trial_1');
+    const params = mocks.sessionsCreate.mock.calls[0][0];
+    expect(params.mode).toBe('subscription');
+    expect(params.subscription_data.trial_period_days).toBe(7);
+    expect(params.metadata).toMatchObject({ plan, trial_days: '7', source: 'onboarding' });
+    expect(params.subscription_data.metadata).toMatchObject({ trial_days: '7', user_id: 'user-1' });
+    expect(params.custom_text).toEqual({ submit: { message: trialCheckoutMessage(7) } });
+    expect(params.payment_method_collection).toBe('always');
+    // The one introductory offer: no promotion codes, no discount.
+    expect(params.allow_promotion_codes).toBe(false);
+    expect(params.discounts).toBeUndefined();
+    expect(mocks.captureEvent).toHaveBeenCalledWith(
+      'user-1',
+      'checkout_started',
+      expect.objectContaining({ plan, with_trial: true, trial_days: 7, onboarding_paywall: true })
+    );
+  });
+
+  it('gives the trial, not the discount, when a checkout asks for both', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const response = await POST(post(trialBody('monthly', { offer: 'welcome30' })));
+
+    expect(response.status).toBe(200);
+    const params = mocks.sessionsCreate.mock.calls[0][0];
+    expect(params.subscription_data.trial_period_days).toBe(7);
+    expect(params.discounts).toBeUndefined();
+    expect(params.metadata.offer).toBeUndefined();
+    expect(mocks.captureEvent).toHaveBeenCalledWith(
+      'user-1',
+      'checkout_started',
+      expect.objectContaining({ with_trial: true, offer: undefined, offer_applied: false })
+    );
+    warn.mockRestore();
+  });
+
+  it('charges today, with no trial, when the plan step did not ask for one', async () => {
+    const response = await POST(post({ plan: 'monthly', source: 'onboarding', onboardingPaywall: true, withTrial: false }));
+
+    expect(response.status).toBe(200);
+    const params = mocks.sessionsCreate.mock.calls[0][0];
+    expect(params.subscription_data).not.toHaveProperty('trial_period_days');
+    expect(params.metadata).not.toHaveProperty('trial_days');
+    expect(params.allow_promotion_codes).toBe(true);
+    expect(mocks.captureEvent).toHaveBeenCalledWith(
+      'user-1',
+      'checkout_started',
+      expect.objectContaining({ with_trial: false })
+    );
+    expect(mocks.captureEvent.mock.calls[0][2]).not.toHaveProperty('trial_days');
+  });
+
+  it.each([
+    ['has finished onboarding (the trial is the plan step’s)', { onboarding_completed: true }],
+    ['has a stored Stripe customer (a trial was started before)', { stripe_customer_id: 'cus_old' }],
+    ['has a stored subscription', { stripe_subscription_id: 'sub_old' }],
+    ['has cancelled a subscription', { subscription_status: 'canceled' }],
+    ['bought a Deadline Pass that has ended', { pro_until: '2026-01-01T00:00:00Z' }],
+    ['bought edit credits', { edit_credits: 100 }],
+  ])('refuses (409, no session) an account that %s', async (_label, fields) => {
+    usageRow(freshRow(fields));
+    await expectRefused(trialBody('annual'));
+  });
+
+  it('refuses when there is no user_usage row', async () => {
+    usageRow(null);
+    await expectRefused(trialBody('monthly'));
+  });
+
+  it('refuses when a one-off purchase is on record in the ledgers', async () => {
+    mocks.ledgerLimit.mockResolvedValue({ data: [{ id: 'purchase_1' }], error: null });
+    await expectRefused(trialBody('monthly'));
+  });
+
+  it('refuses when the ledgers cannot be read (fails closed)', async () => {
+    mocks.ledgerLimit.mockResolvedValue({ data: null, error: { message: 'db down' } });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expectRefused(trialBody('monthly'));
+    error.mockRestore();
+  });
+
+  it.each(['semester', 'deadline_pass', 'credits_100'] as const)('refuses a trial on %s, which charges today', async (plan) => {
+    await expectRefused(trialBody(plan));
+  });
+
+  it('refuses when the trial is switched off (ONBOARDING_TRIAL_ENABLED=false)', async () => {
+    vi.stubEnv('ONBOARDING_TRIAL_ENABLED', 'false');
+    try {
+      await expectRefused(trialBody('monthly'));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  describe('with a Stripe customer on file', () => {
+    beforeEach(() => mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_1' }));
+
+    it('refuses a second trial while the first one’s webhook is still on its way', async () => {
+      // Our row is untouched (the webhook has not landed) but Stripe already has the trialing subscription.
+      mocks.subscriptionsList.mockResolvedValue({
+        data: [{ id: 'sub_trial', status: 'trialing', metadata: { app: 'octree', user_id: 'user-1' } }],
+      });
+      await expectRefused(trialBody('monthly'));
+      expect(mocks.subscriptionsList).toHaveBeenCalledWith({ customer: 'cus_1', status: 'all', limit: 100 });
+    });
+
+    it('refuses after a cancelled trial, even if our row never heard of it', async () => {
+      mocks.subscriptionsList.mockResolvedValue({
+        data: [{ id: 'sub_old', status: 'canceled', metadata: { user_id: 'user-1' } }],
+      });
+      await expectRefused(trialBody('annual'));
+    });
+
+    it('still gives the trial to a customer of the other product on the shared Stripe account', async () => {
+      mocks.subscriptionsList.mockResolvedValue({
+        data: [{ id: 'sub_other', status: 'active', metadata: { app: 'another-product', user_id: 'someone' } }],
+      });
+
+      const response = await POST(post(trialBody('monthly')));
+
+      expect(response.status).toBe(200);
+      const params = mocks.sessionsCreate.mock.calls[0][0];
+      expect(params.subscription_data.trial_period_days).toBe(7);
+      expect(params.customer).toBe('cus_1');
+    });
+  });
+
+  it('still refuses a second subscription from the plan step before looking at the trial', async () => {
+    usageRow(freshRow({ is_pro: true, subscription_status: 'trialing', stripe_subscription_id: 'sub_1' }));
+    const response = await POST(post(trialBody('monthly')));
+    expect(response.status).toBe(409);
+    expect((await response.json()).code).toBeUndefined();
     expect(mocks.sessionsCreate).not.toHaveBeenCalled();
   });
 });

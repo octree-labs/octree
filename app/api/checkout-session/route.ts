@@ -3,6 +3,7 @@ import { headers } from 'next/headers';
 
 import { stripe } from '@/lib/stripe';
 import { createClient } from '@/lib/supabase/server';
+import { createAdminClient } from '@/lib/supabase/admin';
 import { resolveStripeCustomer } from '@/lib/stripe-customer';
 import { getOrCreatePrice } from '@/lib/stripe-prices';
 import {
@@ -12,12 +13,16 @@ import {
   lookupKeyForPlan,
   resolveCheckoutPlan,
 } from '@/lib/checkout-plans';
-import { ensureOfferPromotionCode } from '@/lib/checkout-offers-stripe';
+import { ensureOfferCoupon, retireLegacyPromotionCodesOnce } from '@/lib/checkout-offers-stripe';
+import { NO_INTRO_OFFERS, resolveIntroOffers } from '@/lib/first-purchase-offer-server';
+import { hasUnlimitedEdits } from '@/lib/paywall';
+import { isOctreeSubscription } from '@/lib/stripe-webhook';
+import { TRIAL_UNAVAILABLE_MESSAGE, isTrialPlan, type TrialRow } from '@/lib/trial';
 import { countryFromHeaders, priceTierForCountry } from '@/lib/regional-pricing';
 import { EXPORT_ALREADY_UNLOCKED_MESSAGE, readExportUnlocked } from '@/lib/export-unlock';
 import { AnalyticsEvents } from '@/lib/analytics/events';
 import { hasLiveSubscription, passTrialEnd, type BillingRow } from '@/lib/subscription/pass-trial';
-import { effectiveOfferVariant } from '@/lib/offer-v2/variant';
+import { effectiveOfferVariant, isEnrolledInOfferExperiment, offerVariantTag } from '@/lib/offer-v2/variant';
 import {
   captureServerEventAfterResponse,
   captureServerExceptionAfterResponse,
@@ -40,16 +45,29 @@ import {
  * `onboardingPaywall: true` with `source: 'onboarding'` tags
  * `checkout_started` with `onboarding_paywall`.
  *
- * `offer` names a discount from lib/checkout-offers.ts (`welcome50`, the
- * warm_lead_offer email's link). An unknown id is a 400; a known one for a
- * plan it does not cover (welcome50 is monthly only) is dropped. A valid one opens the
- * session with its promotion code applied (`discounts`). When Stripe will
- * not apply it (WELCOME50 is first-time-transaction only, so a returning
- * customer is refused) the session is opened again without it: the user
- * always reaches checkout.
+ * Introductory offers are for a first-time buyer, and a checkout takes at
+ * most one of them. "First-time" is decided here, on the server: nothing
+ * bought by our own tables (lib/first-purchase-offer.ts `neverPurchased`,
+ * the rule the pages show the offers by) and no Octree subscription, past
+ * or present, on the user's Stripe customer (which catches a subscription
+ * whose webhook has not landed yet, or never did).
+ *
+ * - `withTrial: true` asks for the free trial of the onboarding plan step
+ *   (lib/trial.ts; monthly and annual). It is a request, not a grant: an
+ *   eligible account gets `trial_period_days`, any other gets a 409 with
+ *   TRIAL_UNAVAILABLE_MESSAGE and no session, so nobody who was promised a
+ *   free week lands on a page that charges today. A trial session carries
+ *   no discount.
+ * - `offer` names a discount from lib/checkout-offers.ts (`welcome30`, the
+ *   first-purchase offer; `welcome50`, the link in offer emails sent before
+ *   2026-12-26). An unknown id is a 400; a known one for a plan it does not
+ *   cover (both are monthly only) is dropped. For a first-time buyer the
+ *   session opens with the offer's coupon applied (`discounts`); for anyone
+ *   else, or when Stripe will not apply it, it opens at full price: the
+ *   user always reaches checkout, and Stripe shows the price before they pay.
  *
  * `plan: 'export_single'` also takes `projectId` (required, a uuid): the
- * project whose export the $4.99 purchase unlocks. It is read with the
+ * project whose export the one-off purchase unlocks. It is read with the
  * user's own client (RLS) and filtered on `user_id`, so a project that is
  * not theirs, or does not exist, is a 404 and no session is opened; a
  * project already unlocked is a 409 (it cannot be bought twice).
@@ -115,6 +133,9 @@ export async function POST(request: Request) {
     // /api/offer); checkout never evaluates the flag itself.
     const billingRow = await readBillingRow(supabase, user.id);
     const offerVariant = effectiveOfferVariant(billingRow?.offer_variant, process.env.NEXT_PUBLIC_OFFER_V2);
+    // Whether the experiment assigned that variant; analytics tags the sale
+    // `unassigned` when it did not (lib/offer-v2/variant.ts).
+    const offerEnrolled = isEnrolledInOfferExperiment(billingRow?.offer_variant, process.env.NEXT_PUBLIC_OFFER_V2);
     if (isPassPlan(resolved.plan) && hasLiveSubscription(billingRow)) {
       return NextResponse.json({ error: PASS_WHILE_SUBSCRIBED_MESSAGE }, { status: 409 });
     }
@@ -145,7 +166,8 @@ export async function POST(request: Request) {
     const lookupKey = lookupKeyForPlan(resolved.plan);
     const country = countryFromHeaders(headersList);
     let priceTier = priceTierForCountry(country);
-    const [priceId, customer, promotionCodeId] = await Promise.all([
+    const wantsIntroOffer = resolved.withTrial || !!resolved.offer;
+    const [priceId, customer, couponId, intro] = await Promise.all([
       // A regional price that cannot be resolved (Stripe hiccup, creation
       // refused) must not cost the visitor their checkout: open it at the
       // list price instead, which Stripe shows them before they pay.
@@ -159,8 +181,27 @@ export async function POST(request: Request) {
         console.error('Could not resolve Stripe customer for checkout:', error);
         return null;
       }),
-      resolved.offer ? ensureOfferPromotionCode(resolved.offer, stripe) : Promise.resolve(null),
+      resolved.offer ? ensureOfferCoupon(resolved.offer, stripe) : Promise.resolve(null),
+      // The purchase ledgers are read only when an introductory offer was
+      // asked for, and only for a row that passes every other check.
+      wantsIntroOffer
+        ? resolveIntroOffers(createAdminClient(), user.id, billingRow, { hasUnlimited: hasUnlimitedEdits(user.email) })
+        : Promise.resolve(NO_INTRO_OFFERS),
+      // WELCOME50 can no longer be typed in once this version has served a checkout.
+      retireLegacyPromotionCodesOnce(stripe),
     ]);
+
+    // First-time buyer: nothing bought by our tables, and no Octree
+    // subscription on the user's Stripe customer (the promotion code this
+    // replaces was restricted to first-time transactions by Stripe itself).
+    const firstTimeBuyer =
+      intro.firstPurchase && (!customer || !(await hasOctreeSubscriptionHistory(customer.customerId)));
+    const trialDays =
+      resolved.withTrial && firstTimeBuyer && isTrialPlan(resolved.plan) && !trialEnd ? intro.trialDays : 0;
+    if (resolved.withTrial && trialDays === 0) {
+      console.warn(`[checkout] trial asked for on ${resolved.plan} by an account that does not get one`);
+      return NextResponse.json({ error: TRIAL_UNAVAILABLE_MESSAGE, code: 'trial_unavailable' }, { status: 409 });
+    }
 
     const sessionInput = {
       plan: resolved.plan,
@@ -169,7 +210,7 @@ export async function POST(request: Request) {
       customerId: customer?.customerId ?? null,
       email: user.email,
       origin,
-      withTrial: resolved.withTrial,
+      ...(trialDays > 0 ? { trialDays } : {}),
       source: resolved.source,
       entry: resolved.entry,
       ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
@@ -179,23 +220,27 @@ export async function POST(request: Request) {
       country,
       ...(trialEnd ? { trialEnd } : {}),
       offerVariant,
+      offerEnrolled,
     };
-    let offerApplied = !!resolved.offer && !!promotionCodeId;
-    if (resolved.offer && !promotionCodeId) {
-      console.warn(`[checkout] offer ${resolved.offer} has no promotion code; opening checkout without it`);
+    // A trial session takes no discount; neither does a buyer who is not first-time.
+    let offerApplied = !!resolved.offer && !!couponId && firstTimeBuyer && trialDays === 0;
+    if (resolved.offer && !offerApplied) {
+      console.warn(
+        `[checkout] offer ${resolved.offer} not applied (${
+          !couponId ? 'no coupon' : !firstTimeBuyer ? 'not a first-time buyer' : 'trial'
+        }); opening checkout without it`
+      );
     }
 
     let session;
     try {
       session = await stripe.checkout.sessions.create(
-        buildCheckoutSessionParams(
-          offerApplied ? { ...sessionInput, offer: resolved.offer, promotionCodeId } : sessionInput
-        )
+        buildCheckoutSessionParams(offerApplied ? { ...sessionInput, offer: resolved.offer, couponId } : sessionInput)
       );
     } catch (error) {
       if (!offerApplied || !isRefusedDiscount(error)) throw error;
-      // The promotion code was refused (first-time-transaction restriction,
-      // code deactivated, ...): the user still gets a checkout, at full price.
+      // The coupon was refused (deleted, expired, ...): the user still gets
+      // a checkout, at full price.
       console.warn(
         `[checkout] Stripe refused offer ${resolved.offer}; retrying without it:`,
         (error as { code?: string; message?: string }).code ?? (error as Error).message
@@ -212,7 +257,8 @@ export async function POST(request: Request) {
       plan: resolved.plan,
       source: resolved.source ?? 'unknown',
       entry: resolved.entry,
-      with_trial: resolved.withTrial,
+      with_trial: trialDays > 0,
+      ...(trialDays > 0 ? { trial_days: trialDays } : {}),
       mode: isSubscriptionPlan(resolved.plan) ? 'subscription' : 'payment',
       price_lookup_key: lookupKey,
       price_tier: priceTier,
@@ -220,7 +266,7 @@ export async function POST(request: Request) {
       session_id: session.id,
       captured: 'server',
       ...(trialEnd ? { trial_until_pass_end: true } : {}),
-      offer_variant: offerVariant,
+      offer_variant: offerVariantTag(offerVariant, offerEnrolled),
       ...(resolved.offer ? { offer: offerApplied ? resolved.offer : undefined, offer_applied: offerApplied } : {}),
       ...(isOnboardingPaywallCheckout(body, resolved.source) ? { onboarding_paywall: true } : {}),
     });
@@ -241,20 +287,42 @@ const ALREADY_SUBSCRIBED_MESSAGE =
 const PASS_WHILE_SUBSCRIBED_MESSAGE =
   'You already have Octree Pro through your subscription, so a Deadline Pass would add nothing.';
 
-/** The billing columns the pass guard and the pass trial read. Null on any error (never blocks a sale). */
+/**
+ * The user's user_usage row: the columns the pass guard and the pass trial
+ * read, the stored experiment arm, and what the first-time rule reads
+ * (lib/first-purchase-offer.ts). Null on any error: that never blocks a
+ * sale, and it grants no introductory offer.
+ */
 async function readBillingRow(
   supabase: Awaited<ReturnType<typeof createClient>>,
   userId: string
-): Promise<BillingRow | null> {
+): Promise<(BillingRow & TrialRow) | null> {
   try {
-    const { data } = await (supabase.from('user_usage') as any)
-      .select('subscription_status, stripe_subscription_id, current_period_end, pro_until, offer_variant')
-      .eq('user_id', userId)
-      .maybeSingle();
-    return (data as BillingRow | null) ?? null;
+    const { data } = await (supabase.from('user_usage') as any).select('*').eq('user_id', userId).maybeSingle();
+    return (data as (BillingRow & TrialRow) | null) ?? null;
   } catch (error) {
     console.error('[checkout] could not read the billing row:', error);
     return null;
+  }
+}
+
+/**
+ * Whether the Stripe customer has ever had an Octree subscription, in any
+ * state. Asked only for an account our tables call a first-time buyer that
+ * nevertheless has a Stripe customer: a subscription whose webhook is still
+ * on its way (a second click on the plan step must not start a second
+ * trial), one whose webhook never landed, or a customer of the other
+ * product on this Stripe account, who is a first-time buyer here. A failed
+ * read answers false: the tables already said first-time, and a Stripe
+ * hiccup must not cost the user their checkout.
+ */
+async function hasOctreeSubscriptionHistory(customerId: string): Promise<boolean> {
+  try {
+    const subscriptions = await stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 });
+    return subscriptions.data.some((subscription) => isOctreeSubscription(subscription));
+  } catch (error) {
+    console.error('[checkout] could not read the subscription history of the Stripe customer:', error);
+    return false;
   }
 }
 
@@ -294,10 +362,9 @@ function isOnboardingPaywallCheckout(body: unknown, source: string | undefined):
 
 /**
  * Whether a failed create may be retried without the discount: only a
- * StripeInvalidRequestError (HTTP 400). A refused promotion code is one:
- * `promotion_code_customer_not_first_time` (the customer has prior
- * payments; WELCOME50 is first-time only), `coupon_expired`,
- * `resource_missing` (https://docs.stripe.com/error-codes). The retry is
+ * StripeInvalidRequestError (HTTP 400). A refused coupon is one:
+ * `coupon_expired`, `resource_missing`
+ * (https://docs.stripe.com/error-codes). The retry is
  * kept broad within 400s on purpose: a 400 unrelated to the discount fails
  * the retry too and surfaces as before, while an unlisted refusal code
  * would otherwise cost the user their checkout. Auth (401), permission

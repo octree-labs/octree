@@ -22,16 +22,24 @@ import {
   type BillingRecoveryTemplate,
 } from '@/lib/email/lifecycle';
 import { SAVE_COUPON_ID, SAVE_COUPON_MONTHS, SAVE_COUPON_PERCENT_OFF } from '@/lib/stripe-subscription';
+import { CHECKOUT_OFFERS, isCheckoutOfferId } from '@/lib/checkout-offers';
 import { readExportUnlocked } from '@/lib/export-unlock';
+import { hasFinishedOnboarding, onboardingPaywallApplies } from '@/lib/onboarding/paywall-gate';
+import { hasUnlimitedEdits } from '@/lib/paywall';
 import { isOctreeSubscription } from '@/lib/stripe-webhook';
+import { neverPurchased } from '@/lib/first-purchase-offer';
+import { resolveIntroOffers } from '@/lib/first-purchase-offer-server';
+import { trialDaysFor } from '@/lib/trial';
 import {
   CHECKOUT_OFFER_DELAY_MS,
   CHECKOUT_RECOVERY_COOLDOWN_MS,
   COMEBACK_PROMO_CODE,
   DELINQUENT_STRIPE_STATUSES,
   LIVE_STRIPE_STATUSES,
+  checkoutTrialDays,
   describeAbandonedCheckout,
   describeFailedInvoice,
+  introOfferReturnPath,
   latestInvoiceId,
   selectBillingFollowUps,
   usageRowHasSubscription,
@@ -65,21 +73,73 @@ function billingUrlFor(deps: LifecycleSendDeps): string {
   return `${deps.appUrl}/settings`;
 }
 
-/** The account's email address (auth.users), lower-cased; null when it has none. */
-export async function lookupUserEmail(supabase: Db, userId: string): Promise<string | null> {
+/** The account's email address (lower-cased) and sign-up time (auth.users); null when it has no email. */
+async function lookupAuthUser(supabase: Db, userId: string): Promise<{ email: string; createdAt: string | null } | null> {
   const { data, error } = await supabase.auth.admin.getUserById(userId);
   if (error || !data.user?.email) return null;
-  return data.user.email.toLowerCase();
+  return { email: data.user.email.toLowerCase(), createdAt: data.user.created_at ?? null };
+}
+
+/** The account's email address (auth.users), lower-cased; null when it has none. */
+export async function lookupUserEmail(supabase: Db, userId: string): Promise<string | null> {
+  return (await lookupAuthUser(supabase, userId))?.email ?? null;
 }
 
 async function usageRow(supabase: Db, userId: string) {
-  const { data, error } = await supabase
-    .from('user_usage')
-    .select('is_pro, subscription_status, stripe_customer_id')
-    .eq('user_id', userId)
-    .maybeSingle();
+  // Every column: the trial rule (lib/trial.ts) and the onboarding gate read
+  // more of the row than the subscription check does, and `*` cannot fail on
+  // a column a pending migration has not added yet.
+  const { data, error } = await supabase.from('user_usage').select('*').eq('user_id', userId).maybeSingle();
   if (error) throw new Error(error.message);
   return data;
+}
+
+/**
+ * What a checkout-recovery email has to know about its reader beyond "not
+ * subscribed":
+ *  - `trialAvailable` / `discountAvailable`: the introductory offer their
+ *    cart carried is still theirs, by the rule the pages and the checkout
+ *    route apply (lib/trial.ts, lib/first-purchase-offer.ts, the purchase
+ *    ledgers included). The emails for such a cart say the trial or the
+ *    discount is still there, so they only go out while this holds; the
+ *    checkout decides once more when the reader clicks through.
+ *  - `hasFreePlan`: they can use Octree without paying. False for a
+ *    sign-up the onboarding paywall applies to who is still on the plan
+ *    step, so no email tells them "free stays free".
+ */
+async function recoveryReader(
+  supabase: Db,
+  userId: string,
+  user: { email: string; createdAt: string | null },
+  now: Date
+): Promise<{ trialAvailable: boolean; discountAvailable: boolean; hasFreePlan: boolean }> {
+  const row = await usageRow(supabase, userId);
+  const context = { hasUnlimited: hasUnlimitedEdits(user.email) };
+  const intro = await resolveIntroOffers(supabase, userId, row, { ...context, now });
+  return {
+    // The ledgers could not be read: go by the row alone.
+    trialAvailable: (intro.failed ? trialDaysFor(row, now, context) : intro.trialDays) > 0,
+    discountAvailable: intro.failed ? neverPurchased(row, now, context) : intro.firstPurchase,
+    hasFreePlan: !(onboardingPaywallApplies(user.createdAt) && !hasFinishedOnboarding(row, undefined, now)),
+  };
+}
+
+/**
+ * Why a cart with an introductory offer should not be chased, or null when
+ * the offer is still the reader's (and for a cart without one).
+ */
+function introOfferGone(
+  cart: { trialDays: number; offer: unknown },
+  reader: { trialAvailable: boolean; discountAvailable: boolean }
+): string | null {
+  if (cart.trialDays > 0) return reader.trialAvailable ? null : 'trial no longer available';
+  if (isCheckoutOfferId(cart.offer)) return reader.discountAvailable ? null : 'offer no longer available';
+  return null;
+}
+
+/** "30% off your first month" for a cart that carried a first-purchase discount; null otherwise. */
+function cartOfferLabel(offer: unknown): string | null {
+  return isCheckoutOfferId(offer) ? CHECKOUT_OFFERS[offer].label : null;
 }
 
 /**
@@ -237,9 +297,10 @@ export async function recentlyEmailedCheckoutRecovery(supabase: Db, userId: stri
 }
 
 /**
- * The `checkout_recovery` email for an expired session that Stripe gave a
- * recovery URL, unless the user has subscribed in the meantime. Ledger key:
- * (user, 'checkout_recovery', session id).
+ * The `checkout_recovery` email for an expired session that has a way back
+ * (Stripe's recovery URL, or the in-app page for a cart with an introductory
+ * offer: lib/lifecycle/billing-recovery.ts), unless the user has subscribed
+ * in the meantime. Ledger key: (user, 'checkout_recovery', session id).
  */
 export async function sendCheckoutRecoveryEmail(
   input: CheckoutRecoverySendInput
@@ -247,13 +308,18 @@ export async function sendCheckoutRecoveryEmail(
   const template = 'checkout_recovery';
   const checkout = describeAbandonedCheckout(input.session);
   if (!checkout) return { sent: false, template, ref: null, reason: 'no user_id in session metadata', checkout: null };
-  if (!checkout.recoveryUrl) return { sent: false, template, ref: checkout.sessionId, reason: 'no recovery url', checkout };
+  // A cart with an introductory offer goes back through the app, where the
+  // offer is decided again; never through a Stripe recovery link, even when
+  // the session has one (a session opened before 2026-12-26).
+  const returnPath = introOfferReturnPath(checkout);
+  const recoveryUrl = returnPath ? `${input.deps.appUrl}${returnPath}` : checkout.recoveryUrl;
+  if (!recoveryUrl) return { sent: false, template, ref: checkout.sessionId, reason: 'no recovery url', checkout };
 
   if (await userHasLiveSubscription(input.supabase, input.stripe, checkout.userId, checkout.customerId)) {
     return { sent: false, template, ref: checkout.sessionId, reason: 'already subscribed', checkout };
   }
   // An abandoned `export_single` for a project unlocked since (another tab,
-  // another session): finishing it would charge $4.99 for nothing.
+  // another session): finishing it would charge for nothing.
   const exportProjectId = input.session.metadata?.export_project_id;
   if (exportProjectId && (await readExportUnlocked(input.supabase, exportProjectId))) {
     return { sent: false, template, ref: checkout.sessionId, reason: 'export already unlocked', checkout };
@@ -273,8 +339,15 @@ export async function sendCheckoutRecoveryEmail(
     return { sent: false, template, ref: checkout.sessionId, reason: 'recovery email sent recently', checkout };
   }
 
-  const email = await lookupUserEmail(input.supabase, checkout.userId);
-  if (!email) return { sent: false, template, ref: checkout.sessionId, reason: 'user has no email', checkout };
+  const user = await lookupAuthUser(input.supabase, checkout.userId);
+  if (!user) return { sent: false, template, ref: checkout.sessionId, reason: 'user has no email', checkout };
+  const email = user.email;
+
+  const reader = await recoveryReader(input.supabase, checkout.userId, user, input.now ?? new Date());
+  // The email says the trial (or the discount) is still there: only for
+  // someone who would still be offered it.
+  const gone = introOfferGone(checkout, reader);
+  if (gone) return { sent: false, template, ref: checkout.sessionId, reason: gone, checkout };
 
   const payload: CheckoutRecoveryPayload = {
     session_id: checkout.sessionId,
@@ -283,10 +356,12 @@ export async function sendCheckoutRecoveryEmail(
     amount_cents: checkout.amountCents,
     currency: checkout.currency,
     customer_id: checkout.customerId,
-    recovery_url: checkout.recoveryUrl,
-    recovery_expires_at: checkout.recoveryExpiresAt,
+    recovery_url: recoveryUrl,
+    // An in-app link does not expire.
+    recovery_expires_at: returnPath ? null : checkout.recoveryExpiresAt,
+    trial_days: checkout.trialDays,
+    offer: checkout.offer,
   };
-  const recoveryUrl = checkout.recoveryUrl;
 
   const outcome = await sendBilling(
     {
@@ -303,6 +378,9 @@ export async function sendCheckoutRecoveryEmail(
           amountCents: checkout.amountCents,
           currency: checkout.currency,
           promoCode: null,
+          trialDays: checkout.trialDays,
+          offerLabel: cartOfferLabel(checkout.offer),
+          hasFreePlan: reader.hasFreePlan,
           unsubscribeUrl,
         }),
     },
@@ -791,9 +869,24 @@ async function sendCheckoutRecoveryOffer(
   }
 
   const plan = typeof item.payload.plan === 'string' ? item.payload.plan : null;
-  // The pass takes no promotion codes (lib/checkout-plans.ts) and the
-  // comeback code is for Pro months: a pass cart gets the plain reminder.
-  const promoCode = plan === 'deadline_pass' ? null : await ensureComebackPromoCode(input.stripe);
+  const trialDays = checkoutTrialDays(item.payload.trial_days);
+  const offerLabel = cartOfferLabel(item.payload.offer);
+  const user = await lookupAuthUser(input.supabase, item.userId);
+  const reader = await recoveryReader(
+    input.supabase,
+    item.userId,
+    { email: item.email, createdAt: user?.createdAt ?? null },
+    input.now ?? new Date()
+  );
+  const gone = introOfferGone({ trialDays, offer: item.payload.offer }, reader);
+  if (gone) return { sent: false, template, ref: item.ref, reason: `skip: ${gone}` };
+  // The comeback code is for Pro months on a checkout that takes promotion
+  // codes. Three carts do not, and get the plain last note: the pass (no
+  // codes, lib/checkout-plans.ts), a trial cart and a cart that already
+  // carries the first-purchase discount (their link goes back into the
+  // app, and one introductory offer is all a checkout gets).
+  const takesPromoCode = plan !== 'deadline_pass' && trialDays === 0 && !offerLabel;
+  const promoCode = takesPromoCode ? await ensureComebackPromoCode(input.stripe) : null;
   if (promoCode) summary.checkout_recovery_offer.promo_code = promoCode;
   const amountCents = typeof item.payload.amount_cents === 'number' ? item.payload.amount_cents : null;
   const currency = typeof item.payload.currency === 'string' ? item.payload.currency : null;
@@ -813,6 +906,9 @@ async function sendCheckoutRecoveryOffer(
           amountCents,
           currency,
           promoCode,
+          trialDays,
+          offerLabel,
+          hasFreePlan: reader.hasFreePlan,
           unsubscribeUrl,
         }),
     },

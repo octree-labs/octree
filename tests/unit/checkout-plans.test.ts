@@ -10,7 +10,9 @@ import {
   lookupKeyForPlan,
   resolveCheckoutPlan,
   resolveReturnPath,
+  trialCheckoutMessage,
 } from '@/lib/checkout-plans';
+import { guaranteeLine } from '@/lib/offer-v2/offer';
 
 describe('resolveCheckoutPlan', () => {
   it('keeps a valid successPath and drops an unsafe one', () => {
@@ -142,7 +144,6 @@ describe('buildCheckoutSessionParams', () => {
     customerId: null,
     email: 'buyer@example.com',
     origin: 'https://app.example.com',
-    withTrial: false,
   };
 
   it('continues /success to the onboarding paywall\'s next page for a subscription only', () => {
@@ -193,9 +194,107 @@ describe('buildCheckoutSessionParams', () => {
     expect(Object.fromEntries(cancel.searchParams)).toEqual({ to: '/projects/abc?x=1', plan: 'monthly', source: 'toolbar' });
   });
 
-  it('adds the 3-day trial only when asked', () => {
-    const params = buildCheckoutSessionParams({ ...base, plan: 'monthly', withTrial: true });
-    expect(params.subscription_data?.trial_period_days).toBe(3);
+  describe('free trial', () => {
+    it.each(['monthly', 'annual'] as const)('%s: starts the trial the server granted and says so on the Checkout page', (plan) => {
+      const params = buildCheckoutSessionParams({ ...base, plan, trialDays: 7 });
+
+      expect(params.subscription_data?.trial_period_days).toBe(7);
+      expect(params.subscription_data).not.toHaveProperty('trial_end');
+      // The webhook, /success and the recovery email read the trial off the metadata.
+      expect(params.metadata).toMatchObject({ trial_days: '7' });
+      expect(params.subscription_data?.metadata).toMatchObject({ trial_days: '7' });
+      // What is charged and when, next to Stripe's own button.
+      expect(params.custom_text).toEqual({ submit: { message: trialCheckoutMessage(7) } });
+      // A card up front, so the first charge can be made when the trial ends.
+      expect(params.payment_method_collection).toBe('always');
+    });
+
+    it('states the terms: nothing today, when it starts being charged is up to cancelling, and where to cancel', () => {
+      expect(trialCheckoutMessage(7)).toBe(
+        'Nothing is charged today. Your 7-day free trial starts now; cancel before it ends (Settings, then Billing) and you pay nothing.'
+      );
+      // No reminder is promised: the app sends none.
+      expect(trialCheckoutMessage(7)).not.toMatch(/remind|email you|notify/i);
+      expect(trialCheckoutMessage(7).length).toBeLessThanOrEqual(1200);
+    });
+
+    it('has no Stripe recovery link: that link would reopen the trial for 30 days without asking the server again', () => {
+      const params = buildCheckoutSessionParams({ ...base, plan: 'annual', trialDays: 7, nowSeconds: 1_760_000_000 });
+      expect(params).not.toHaveProperty('after_expiration');
+      // The session still expires (and still sends checkout.session.expired, which the recovery email hangs on).
+      expect(params.expires_at).toBe(1_760_000_000 + CHECKOUT_SESSION_TTL_SECONDS);
+    });
+
+    it('is the one introductory offer: no promotion codes and no discount', () => {
+      const params = buildCheckoutSessionParams({
+        ...base,
+        plan: 'monthly',
+        trialDays: 7,
+        offer: 'welcome30',
+        couponId: 'octree-first-month-30',
+      });
+
+      expect(params.allow_promotion_codes).toBe(false);
+      expect(params).not.toHaveProperty('after_expiration');
+      expect(params.discounts).toBeUndefined();
+      expect(params.metadata).not.toHaveProperty('offer');
+      expect(params.subscription_data?.trial_period_days).toBe(7);
+    });
+
+    it('shows the trial terms, not the guarantee, on an offer_v2 checkout: nothing is charged in the week it covers', () => {
+      const params = buildCheckoutSessionParams({ ...base, plan: 'annual', trialDays: 7, offerVariant: 'offer_v2' });
+      expect(params.custom_text).toEqual({ submit: { message: trialCheckoutMessage(7) } });
+      expect(trialCheckoutMessage(7)).not.toBe(guaranteeLine());
+      expect(JSON.stringify(params.custom_text)).not.toMatch(/guarantee|refund/i);
+    });
+
+    it.each(['semester', 'credits_100', 'generate_single', 'deadline_pass'] as const)(
+      '%s charges today: it never starts a trial',
+      (plan) => {
+        const params = buildCheckoutSessionParams({ ...base, plan, trialDays: 7 });
+        expect(params.subscription_data ?? {}).not.toHaveProperty('trial_period_days');
+        expect(params.metadata).not.toHaveProperty('trial_days');
+        expect(params).not.toHaveProperty('payment_method_collection');
+        expect(params.custom_text).toBeUndefined();
+      }
+    );
+
+    it.each([undefined, 0, -1, 2.5, Number.NaN])('no trial for trialDays = %s', (trialDays) => {
+      const params = buildCheckoutSessionParams({ ...base, plan: 'monthly', trialDays });
+      expect(params).toEqual(buildCheckoutSessionParams({ ...base, plan: 'monthly' }));
+      expect(params.subscription_data).not.toHaveProperty('trial_period_days');
+      expect(params.allow_promotion_codes).toBe(true);
+    });
+
+    it('leaves a subscription bought during a Deadline Pass as it was: billing deferred to the pass end, no trial terms', () => {
+      const trialEnd = 1_800_000_000;
+      const params = buildCheckoutSessionParams({ ...base, plan: 'monthly', trialEnd, trialDays: 7 });
+      expect(params.subscription_data?.trial_end).toBe(trialEnd);
+      expect(params.subscription_data).not.toHaveProperty('trial_period_days');
+      expect(params.metadata).not.toHaveProperty('trial_days');
+      expect(params.custom_text).toBeUndefined();
+      expect(params.allow_promotion_codes).toBe(true);
+    });
+  });
+
+  describe('experiment tag', () => {
+    it('records whether the experiment counted the buyer next to the paywall they saw', () => {
+      const enrolled = buildCheckoutSessionParams({ ...base, plan: 'monthly', offerVariant: 'offer_v2', offerEnrolled: true });
+      expect(enrolled.metadata).toMatchObject({ offer_variant: 'offer_v2', offer_enrolled: '1' });
+      expect(enrolled.subscription_data?.metadata).toMatchObject({ offer_variant: 'offer_v2', offer_enrolled: '1' });
+
+      const legacy = buildCheckoutSessionParams({ ...base, plan: 'monthly', offerVariant: 'control', offerEnrolled: false });
+      expect(legacy.metadata).toMatchObject({ offer_variant: 'control', offer_enrolled: '0' });
+    });
+
+    it('writes neither key without a variant, and no enrolment flag when it was not passed', () => {
+      const plain = buildCheckoutSessionParams({ ...base, plan: 'monthly', offerEnrolled: true });
+      expect(plain.metadata).not.toHaveProperty('offer_variant');
+      expect(plain.metadata).not.toHaveProperty('offer_enrolled');
+      const old = buildCheckoutSessionParams({ ...base, plan: 'monthly', offerVariant: 'control' });
+      expect(old.metadata).toMatchObject({ offer_variant: 'control' });
+      expect(old.metadata).not.toHaveProperty('offer_enrolled');
+    });
   });
 
   describe('abandoned-checkout recovery', () => {
@@ -287,13 +386,15 @@ describe('buildCheckoutSessionParams', () => {
 
 describe('checkout offers', () => {
   it('keeps a known offer for the monthly plan', () => {
+    expect(resolveCheckoutPlan({ plan: 'monthly', offer: 'welcome30' })).toMatchObject({ ok: true, plan: 'monthly', offer: 'welcome30' });
+    expect(resolveCheckoutPlan({ offer: 'welcome30' })).toMatchObject({ ok: true, plan: 'monthly', offer: 'welcome30' });
+    // The link in an email sent before the offer changed.
     expect(resolveCheckoutPlan({ plan: 'monthly', offer: 'welcome50' })).toMatchObject({ ok: true, plan: 'monthly', offer: 'welcome50' });
-    expect(resolveCheckoutPlan({ offer: 'welcome50' })).toMatchObject({ ok: true, plan: 'monthly', offer: 'welcome50' });
   });
 
   it('drops an offer for annual, semester and the one-off purchases without failing', () => {
     for (const plan of ['annual', 'semester', 'credits_100', 'generate_single']) {
-      const resolved = resolveCheckoutPlan({ plan, offer: 'welcome50' });
+      const resolved = resolveCheckoutPlan({ plan, offer: 'welcome30' });
       expect(resolved.ok).toBe(true);
       expect(resolved).not.toHaveProperty('offer');
     }
@@ -313,25 +414,36 @@ describe('checkout offers', () => {
     customerId: null,
     email: 'buyer@example.com',
     origin: 'https://app.example.com',
-    withTrial: false,
     nowSeconds: 1_800_000_000,
   };
 
-  it('swaps the promotion code box for the discount and tags the metadata', () => {
-    const params = buildCheckoutSessionParams({ ...base, plan: 'monthly', offer: 'welcome50', promotionCodeId: 'promo_1' });
-    expect(params.discounts).toEqual([{ promotion_code: 'promo_1' }]);
+  it('puts the coupon on the session itself (no promotion code) and tags the metadata', () => {
+    const params = buildCheckoutSessionParams({
+      ...base,
+      plan: 'monthly',
+      offer: 'welcome30',
+      couponId: 'octree-first-month-30',
+    });
+    expect(params.discounts).toEqual([{ coupon: 'octree-first-month-30' }]);
+    // Stripe refuses a promotion-code box next to a prefilled discount.
     expect(params).not.toHaveProperty('allow_promotion_codes');
-    // Recovery stays on, without its own promotion code box next to the discount.
-    expect(params.after_expiration).toEqual({ recovery: { enabled: true } });
-    expect(params.metadata).toMatchObject({ offer: 'welcome50' });
-    expect(params.subscription_data?.metadata).toMatchObject({ offer: 'welcome50' });
+    // No Stripe recovery link: it would reopen the discounted session for 30
+    // days without the first-time check. The recovery email links to /buy.
+    expect(params).not.toHaveProperty('after_expiration');
+    expect(params.expires_at).toBe(base.nowSeconds + CHECKOUT_SESSION_TTL_SECONDS);
+    expect(params.metadata).toMatchObject({ offer: 'welcome30' });
+    expect(params.subscription_data?.metadata).toMatchObject({ offer: 'welcome30' });
+    expect(params.subscription_data).not.toHaveProperty('trial_period_days');
   });
 
-  it('is unchanged without an offer or without its promotion code id', () => {
+  it('is unchanged without an offer or without its coupon id', () => {
     const plain = buildCheckoutSessionParams({ ...base, plan: 'monthly' });
-    expect(buildCheckoutSessionParams({ ...base, plan: 'monthly', offer: 'welcome50', promotionCodeId: null })).toEqual(plain);
+    expect(buildCheckoutSessionParams({ ...base, plan: 'monthly', offer: 'welcome30', couponId: null })).toEqual(plain);
+    expect(buildCheckoutSessionParams({ ...base, plan: 'monthly', couponId: 'octree-first-month-30' })).toEqual(plain);
     expect(plain.allow_promotion_codes).toBe(true);
     expect(plain.discounts).toBeUndefined();
+    // An ordinary checkout keeps Stripe's recovery link.
+    expect(plain.after_expiration).toEqual({ recovery: { enabled: true, allow_promotion_codes: true } });
   });
 });
 
@@ -343,7 +455,6 @@ describe('export_single (one-off export unlock for one project)', () => {
     customerId: null,
     email: 'buyer@example.com',
     origin: 'https://app.example.com',
-    withTrial: false,
     nowSeconds: 1_800_000_000,
   };
 

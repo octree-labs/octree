@@ -20,20 +20,33 @@
  *              most one per calendar month (ledger ref = `YYYY-MM`).
  *   warm_lead_offer  free user who has never paid (not entitled to Pro, no
  *              subscription relationship, no Stripe customer, no one-off
- *              purchase: WELCOME50 is first-time-transaction only) whose
- *              latest paywall hit (paywall_hits, last 7 days) is 1h..3d
- *              old: 50% off the first Pro month (WELCOME50). Once per user
- *              under any ledger ref, and mutually exclusive with limit_hit:
- *              whoever got one of the two never gets the other.
+ *              purchase: the discount is for a first purchase only) whose
+ *              latest paywall hit (paywall_hits, last 7 days) is an
+ *              in-product paywall 1h..3d old: the first-purchase discount
+ *              on the first Pro month (lib/checkout-offers.ts). Once per
+ *              user under any ledger ref, and mutually exclusive with
+ *              limit_hit: whoever got one of the two never gets the other.
+ *   plan_step_reminder  a sign-up who has never paid and is still on the
+ *              onboarding plan step (onboarding not completed) whose latest
+ *              paywall hit is that step, 25h..4d old: one reminder that the
+ *              account is a step from ready, naming the free trial when the
+ *              plan step offers one. Once per user. Not for anyone who
+ *              opened a checkout there: the checkout-recovery sequence
+ *              (lib/lifecycle/billing-recovery.ts) is theirs. The plan step
+ *              records a hit on arrival and again on the checkout button,
+ *              so the 25 hours always run from after the checkout was
+ *              opened: by then its session has expired and its email is in
+ *              the ledger.
  *
  * One email per user per run, highest-priority template first
- * (warm_lead_offer > limit_hit > day7 > welcome > winback > pro_inactive),
- * oldest-eligible first, capped. Which templates may send is decided by
+ * (warm_lead_offer > plan_step_reminder > limit_hit > day7 > welcome >
+ * winback > pro_inactive), oldest-eligible first, capped. Which templates may send is decided by
  * `enabledTemplates` (lib/lifecycle/config.ts): welcome and day7 are paused
  * by default; disabled templates are still evaluated so a dry run can report
  * their eligible counts.
  */
 import {
+  planStepReminderEmail,
   warmLeadOfferEmail,
   type LifecycleEmailContent,
   type LifecycleTemplate,
@@ -43,6 +56,7 @@ import {
 import { isAdminEmail } from '@/lib/admin';
 import { hasUnlimitedEdits } from '@/lib/paywall';
 import { isProEntitled, proPassActive } from '@/lib/subscription/entitlement';
+import { trialDaysFromEnv } from '@/lib/trial';
 
 export interface LifecycleUserRow {
   userId: string;
@@ -88,9 +102,16 @@ export interface LifecycleUserRow {
   lastActivityAt?: string | null;
   /**
    * The user's latest paywall_hits row of the last 7 days, null when none
-   * (or the table is not there yet). Loaded for the warm_lead_offer rule.
+   * (or the table is not there yet). Loaded for the warm_lead_offer and
+   * plan_step_reminder rules.
    */
   lastPaywallHit?: PaywallHit | null;
+  /**
+   * user_usage.onboarding_completed. False means the user is still on the
+   * onboarding plan step; null or absent means unknown (no row), which the
+   * plan_step_reminder rule treats as "not known to be there".
+   */
+  onboardingCompleted?: boolean | null;
   /**
    * The user has a credit_purchases or generation_purchases row: they have
    * paid Octree before (credit pack, single generation), so a first-time-only
@@ -100,12 +121,15 @@ export interface LifecycleUserRow {
 }
 
 export interface PaywallHit {
-  /** ProFeature: 'ai-edit' | 'export' | 'generate'. */
+  /** PaywallFeature: 'ai-edit' | 'export' | 'generate' | 'ats', or 'onboarding' for the plan step. */
   feature: string;
-  /** PaywallReason: 'daily_limit' | 'pro_feature' | 'generate_quota'. */
+  /** PaywallReason: 'daily_limit' | 'pro_feature' | 'generate_quota' | 'onboarding_required' | ... */
   reason: string;
   createdAt: string;
 }
+
+/** `paywall_hits.feature` of the onboarding plan step (app/onboarding/components/plan-step-actions.tsx). */
+export const ONBOARDING_PAYWALL_FEATURE = 'onboarding';
 
 export interface LifecycleSelectionInput {
   users: LifecycleUserRow[];
@@ -123,6 +147,12 @@ export interface LifecycleSelectionInput {
   now: Date;
   /** Maximum sends per run across all templates. */
   cap?: number;
+  /**
+   * Days of free trial the onboarding plan step offers (lib/trial.ts), 0
+   * for none: plan_step_reminder only mentions a trial that is on offer.
+   * Defaults to this deployment's setting.
+   */
+  trialDays?: number;
 }
 
 export interface LifecycleCandidate {
@@ -175,25 +205,39 @@ export const LIFECYCLE_RULES = {
    * reads `lookbackMs` of paywall_hits.
    */
   warm_lead_offer: { minHitAgeMs: 1 * HOUR_MS, maxHitAgeMs: 3 * DAY_MS, lookbackMs: 7 * DAY_MS },
+  /**
+   * Measured from the latest hit on the onboarding plan step (arriving
+   * there, and the checkout button: app/onboarding/page.tsx). At least 25
+   * hours: a Checkout Session opened from that step lives just under a day
+   * (lib/checkout-plans.ts) and its recovery email goes out when it
+   * expires, so by now anyone who opened one is in the ledger and is left
+   * to that sequence. At most four days, which the daily cron cannot miss.
+   * Inside the loader's 7 days of paywall_hits.
+   */
+  plan_step_reminder: { minHitAgeMs: 25 * HOUR_MS, maxHitAgeMs: 4 * DAY_MS },
 } as const;
 
 /**
- * Templates a user gets at most one of, ever: the warm-lead discount and
- * the plain limit_hit upsell pitch the same moment.
+ * Templates never sent to someone who already got one of the listed ones
+ * (under any ledger ref). The warm-lead discount and the plain limit_hit
+ * upsell pitch the same moment; the plan-step reminder stands aside for the
+ * checkout-recovery sequence, which already chases the same sign-up.
  */
-const MUTUALLY_EXCLUSIVE: Partial<Record<ScheduledLifecycleTemplate, ScheduledLifecycleTemplate>> = {
-  warm_lead_offer: 'limit_hit',
-  limit_hit: 'warm_lead_offer',
+const EXCLUDED_BY: Partial<Record<ScheduledLifecycleTemplate, readonly LifecycleTemplate[]>> = {
+  warm_lead_offer: ['limit_hit'],
+  limit_hit: ['warm_lead_offer'],
+  plan_step_reminder: ['checkout_recovery', 'checkout_recovery_offer'],
 };
 
 /** Templates that go out at most once per user whatever ref the ledger row has. */
-const ONCE_EVER = new Set<ScheduledLifecycleTemplate>(['warm_lead_offer']);
+const ONCE_EVER = new Set<ScheduledLifecycleTemplate>(['warm_lead_offer', 'plan_step_reminder']);
 
 export const DEFAULT_SEND_CAP = 200;
 
 /** Templates in the order a user who qualifies for several gets them. */
 export const TEMPLATE_PRIORITY: readonly ScheduledLifecycleTemplate[] = [
   'warm_lead_offer',
+  'plan_step_reminder',
   'limit_hit',
   'day7',
   'welcome',
@@ -317,19 +361,44 @@ export function eligibleSince(user: LifecycleUserRow, template: ScheduledLifecyc
       // A free user who has never paid: not Pro by the entitlement rule (nor
       // by the `is_pro` flag or a past_due / paused / unlimited status, which
       // hasSubscription above already excluded), no Stripe subscription or
-      // customer, and no one-off purchase. WELCOME50 is restricted to
-      // first-time transactions, so anyone with prior payments would be
-      // promised a discount Stripe then refuses.
-      if (user.subscriptionStatus === 'unlimited' || isEntitledToPro(user, now)) return null;
-      if (user.stripeSubscriptionId || user.stripeCustomerId || user.hasOneOffPurchase || user.proUntil) return null;
-      const hit = ms(user.lastPaywallHit?.createdAt ?? null);
-      if (hit === null) return null;
-      const age = nowMs - hit;
-      const { minHitAgeMs, maxHitAgeMs } = LIFECYCLE_RULES.warm_lead_offer;
-      if (age < minHitAgeMs || age > maxHitAgeMs) return null;
-      return hit;
+      // customer, and no one-off purchase. The discount is for a first
+      // purchase only (the checkout route decides), so anyone with prior
+      // payments would be promised a discount the checkout then withholds.
+      if (!hasNeverPaid(user, now)) return null;
+      // The plan step is not an in-product paywall: its visitors get
+      // plan_step_reminder (and, on that step, the trial, not this discount).
+      if (user.lastPaywallHit?.feature === ONBOARDING_PAYWALL_FEATURE) return null;
+      return hitInWindow(user, LIFECYCLE_RULES.warm_lead_offer, nowMs);
+    }
+    case 'plan_step_reminder': {
+      // Still on the plan step, and known to be: an unknown flag is not "there".
+      if (user.onboardingCompleted !== false || !hasNeverPaid(user, now)) return null;
+      if (user.lastPaywallHit?.feature !== ONBOARDING_PAYWALL_FEATURE) return null;
+      return hitInWindow(user, LIFECYCLE_RULES.plan_step_reminder, nowMs);
     }
   }
+}
+
+/**
+ * Never paid Octree, by the columns the loader has: not Pro by the
+ * entitlement rule, no Stripe subscription or customer, no Deadline Pass and
+ * no one-off purchase.
+ */
+function hasNeverPaid(user: LifecycleUserRow, now: Date): boolean {
+  if (user.subscriptionStatus === 'unlimited' || isEntitledToPro(user, now)) return false;
+  return !(user.stripeSubscriptionId || user.stripeCustomerId || user.hasOneOffPurchase || user.proUntil);
+}
+
+/** The time of the user's latest paywall hit when its age is inside the rule's window, else null. */
+function hitInWindow(
+  user: LifecycleUserRow,
+  rule: { minHitAgeMs: number; maxHitAgeMs: number },
+  nowMs: number
+): number | null {
+  const hit = ms(user.lastPaywallHit?.createdAt ?? null);
+  if (hit === null) return null;
+  const age = nowMs - hit;
+  return age < rule.minHitAgeMs || age > rule.maxHitAgeMs ? null : hit;
 }
 
 /** "earlier today" / "yesterday" / "a couple of days ago" for a hit `ageMs` old. */
@@ -346,6 +415,16 @@ function warmLeadExtras(user: LifecycleUserRow, now: Date): Pick<LifecycleCandid
   return {
     payload: { feature: hit.feature, reason: hit.reason, hit_at: hit.createdAt },
     render: (input) => warmLeadOfferEmail({ ...input, reason: hit.reason, feature: hit.feature, when }),
+  };
+}
+
+/** The plan_step_reminder candidate's render and ledger payload: the hit, and the trial it names (0 for none). */
+function planStepExtras(user: LifecycleUserRow, now: Date, trialDays: number): Pick<LifecycleCandidate, 'render' | 'payload'> {
+  const hit = user.lastPaywallHit!;
+  const when = hitWhen(now.getTime() - Date.parse(hit.createdAt));
+  return {
+    payload: { feature: hit.feature, reason: hit.reason, hit_at: hit.createdAt, trial_days: trialDays },
+    render: (input) => planStepReminderEmail({ ...input, trialDays, when }),
   };
 }
 
@@ -366,6 +445,7 @@ export function selectLifecycleCandidates(input: LifecycleSelectionInput): Lifec
   const sentAnyRef = new Set(Array.from(input.sent, (s) => `${s.userId}:${s.template}`));
   const enabled = new Set(input.enabledTemplates);
   const cap = input.cap ?? DEFAULT_SEND_CAP;
+  const trialDays = input.trialDays ?? trialDaysFromEnv();
 
   const eligible: Record<ScheduledLifecycleTemplate, LifecycleCandidate[]> = {
     welcome: [],
@@ -374,6 +454,7 @@ export function selectLifecycleCandidates(input: LifecycleSelectionInput): Lifec
     winback: [],
     pro_inactive: [],
     warm_lead_offer: [],
+    plan_step_reminder: [],
   };
 
   const claimed = new Set<string>();
@@ -385,8 +466,7 @@ export function selectLifecycleCandidates(input: LifecycleSelectionInput): Lifec
       if (suppressed.has(email) || optedOut.has(user.userId)) continue;
       if (sentKeys.has(`${user.userId}:${template}:${ref}`)) continue;
       if (ONCE_EVER.has(template) && sentAnyRef.has(`${user.userId}:${template}`)) continue;
-      const exclusive = MUTUALLY_EXCLUSIVE[template];
-      if (exclusive && sentAnyRef.has(`${user.userId}:${exclusive}`)) continue;
+      if (EXCLUDED_BY[template]?.some((other) => sentAnyRef.has(`${user.userId}:${other}`))) continue;
       const since = eligibleSince(user, template, input.now);
       if (since === null) continue;
       eligible[template].push({
@@ -396,6 +476,7 @@ export function selectLifecycleCandidates(input: LifecycleSelectionInput): Lifec
         eligibleSince: since,
         ...(ref ? { ref } : {}),
         ...(template === 'warm_lead_offer' ? warmLeadExtras(user, input.now) : {}),
+        ...(template === 'plan_step_reminder' ? planStepExtras(user, input.now, trialDays) : {}),
       });
     }
     eligible[template].sort((a, b) => a.eligibleSince - b.eligibleSince || a.userId.localeCompare(b.userId));

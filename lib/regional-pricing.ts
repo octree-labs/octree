@@ -95,11 +95,14 @@ export const REGIONAL_AMOUNT_CENTS: Record<RegionalPlan, Record<RegionalTier, nu
   monthly: { tier2: 1797, tier3: 1197 },
   annual: { tier2: 14100, tier3: 9300 },
   semester: { tier2: 5100, tier3: 3600 },
-  credits_100: { tier2: 300, tier3: 200 },
-  generate_single: { tier2: 199, tier3: 99 },
-  export_single: { tier2: 299, tier3: 199 },
-  // Same list price as export_single ($4.99), so the same regional amounts.
-  deadline_pass: { tier2: 299, tier3: 199 },
+  // The one-off purchases, tripled with their list prices on 2026-12-26 and
+  // kept at the same share of list (tier2 about 60%, tier3 about 40%; the
+  // single generation 67% and 33%).
+  credits_100: { tier2: 900, tier3: 600 },
+  generate_single: { tier2: 599, tier3: 299 },
+  export_single: { tier2: 899, tier3: 599 },
+  // Same list price as export_single ($14.99), so the same regional amounts.
+  deadline_pass: { tier2: 899, tier3: 599 },
 };
 
 export function regionalAmountCents(plan: RegionalPlan, tier: RegionalTier): number {

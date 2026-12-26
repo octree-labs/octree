@@ -7,7 +7,18 @@ import { createClient } from '@/lib/supabase/client';
 import { isOfferVariant } from '@/lib/offer-v2/variant';
 import type { OfferResponse } from '@/lib/offer-v2/offer';
 
-const CONTROL: OfferResponse = { variant: 'control' };
+/** A failed or slow request: the control paywall, not counted in the experiment, no trial wording. */
+const CONTROL: OfferResponse = { variant: 'control', enrolled: false, trial: null };
+
+/** Only what the server may have sent: a boolean, and a whole positive number of trial days. */
+function normalizeOffer(body: OfferResponse): OfferResponse {
+  const days = body.trial?.days;
+  return {
+    ...body,
+    enrolled: body.enrolled === true,
+    trial: typeof days === 'number' && Number.isInteger(days) && days > 0 ? { days } : null,
+  };
+}
 
 /** GET /api/offer is given this long; after it the page goes on as control. */
 export const OFFER_FETCH_TIMEOUT_MS = 4000;
@@ -17,7 +28,7 @@ export async function fetchOffer(url: string, timeoutMs: number = OFFER_FETCH_TI
     const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return CONTROL;
     const body = (await res.json()) as OfferResponse;
-    return isOfferVariant(body?.variant) ? body : CONTROL;
+    return isOfferVariant(body?.variant) ? normalizeOffer(body) : CONTROL;
   } catch {
     // Network error, abort on timeout, bad JSON: never leave the paywall waiting.
     return CONTROL;
@@ -53,11 +64,12 @@ function useSessionUserId(enabled: boolean): string | null | undefined {
 }
 
 /**
- * The user's paywall arm and offer_v2 details from GET /api/offer
- * (`onboarding-offer-v2`; the call assigns the arm, so only call it where a
- * paywall is shown). Keyed on the user id so a different account in the same
- * tab gets its own answer. `undefined` while loading (at most
- * OFFER_FETCH_TIMEOUT_MS); any failure resolves to `control`.
+ * The user's paywall arm, whether they get the free trial, and the offer_v2
+ * details, from GET /api/offer (`onboarding-offer-v2`; the call assigns the
+ * arm, so only call it where a paywall is shown). Keyed on the user id so a
+ * different account in the same tab gets its own answer. `undefined` while
+ * loading (at most OFFER_FETCH_TIMEOUT_MS); any failure resolves to
+ * `control` with no trial.
  */
 export function useOffer({ enabled = true }: { enabled?: boolean } = {}): OfferResponse | undefined {
   const userId = useSessionUserId(enabled);
@@ -68,17 +80,4 @@ export function useOffer({ enabled = true }: { enabled?: boolean } = {}): OfferR
     dedupingInterval: 10 * 60 * 1000,
   });
   return data;
-}
-
-/** Milliseconds until `endsAt`, ticking every `intervalMs`; null without a deadline. */
-export function useCountdown(endsAt: string | null | undefined, intervalMs = 30_000): number | null {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!endsAt) return;
-    const id = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(id);
-  }, [endsAt, intervalMs]);
-  if (!endsAt) return null;
-  const end = Date.parse(endsAt);
-  return Number.isFinite(end) ? end - now : null;
 }

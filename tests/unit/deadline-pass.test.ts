@@ -47,18 +47,27 @@ beforeAll(() => vi.useFakeTimers({ toFake: ['Date'], now: NOW }));
 afterAll(() => vi.useRealTimers());
 
 describe('Deadline Pass price', () => {
-  it('is $4.99 for 7 days at the list price, matching the Stripe definition', () => {
+  it('is $14.99 for 7 days at the list price, matching the Stripe definition', () => {
     expect(PRO_PASS_DAYS).toBe(7);
     expect(PRICE_LOOKUP_KEYS.deadline_pass).toBe('octree_deadline_pass_7d');
     expect(PRICE_DEFINITIONS.octree_deadline_pass_7d.unitAmount).toBe(Math.round(DEADLINE_PASS_PRICE.amount * 100));
     expect(PRICE_DEFINITIONS.octree_deadline_pass_7d.recurring).toBeUndefined();
-    expect(pricingCatalog('standard').deadlinePass).toEqual({ amount: 4.99, price: '$4.99', days: 7 });
+    expect(pricingCatalog('standard').deadlinePass).toEqual({ amount: 14.99, price: '$14.99', days: 7 });
   });
 
-  it('follows the regional ratios of the other $4.99 one-off (export_single) in every tier', () => {
+  it('costs half a month of Pro, so a week of it never undercuts the plan it stands in for', () => {
+    // Four passes cover a month; they cost more than the monthly plan at every tier.
+    expect(DEADLINE_PASS_PRICE.amount * 4).toBeGreaterThan(pricingCatalog('standard').proPlans.monthly.amount);
+    for (const tier of ['tier2', 'tier3'] as const) {
+      const catalog = pricingCatalog(tier);
+      expect(catalog.deadlinePass.amount * 4).toBeGreaterThan(catalog.proPlans.monthly.amount);
+    }
+  });
+
+  it('follows the regional ratios of the other $14.99 one-off (export_single) in every tier', () => {
     expect(REGIONAL_AMOUNT_CENTS.deadline_pass).toEqual(REGIONAL_AMOUNT_CENTS.export_single);
-    expect(pricingCatalog('tier2').deadlinePass).toEqual({ amount: 2.99, price: '$2.99', days: 7 });
-    expect(pricingCatalog('tier3').deadlinePass).toEqual({ amount: 1.99, price: '$1.99', days: 7 });
+    expect(pricingCatalog('tier2').deadlinePass).toEqual({ amount: 8.99, price: '$8.99', days: 7 });
+    expect(pricingCatalog('tier3').deadlinePass).toEqual({ amount: 5.99, price: '$5.99', days: 7 });
   });
 
   describe('getOrCreatePrice', () => {
@@ -82,15 +91,15 @@ describe('Deadline Pass price', () => {
     it('creates the list price as a one-time price under its lookup key', async () => {
       const { client, created } = fakeClient();
       await getOrCreatePrice('octree_deadline_pass_7d', client);
-      expect(created[0]).toMatchObject({ lookup_key: 'octree_deadline_pass_7d', unit_amount: 499, currency: 'usd' });
+      expect(created[0]).toMatchObject({ lookup_key: 'octree_deadline_pass_7d', unit_amount: 1499, currency: 'usd' });
       expect(created[0].recurring).toBeUndefined();
     });
 
-    it('creates the tier3 price at $1.99 on the list price product', async () => {
+    it('creates the tier3 price at $5.99 on the list price product', async () => {
       const { client, created } = fakeClient();
       await getOrCreatePrice('octree_deadline_pass_7d', client, 'tier3');
       const regional = created.find((p) => p.lookup_key === 'octree_deadline_pass_7d__tier3');
-      expect(regional).toMatchObject({ unit_amount: 199, product: 'prod_pass' });
+      expect(regional).toMatchObject({ unit_amount: 599, product: 'prod_pass' });
       expect(regional?.metadata).toMatchObject({ octree_plan: 'octree_deadline_pass_7d', octree_price_tier: 'tier3' });
     });
   });
@@ -115,7 +124,8 @@ describe('Deadline Pass checkout', () => {
       customerId: null,
       email: 'a@example.com',
       origin: 'https://app.example',
-      withTrial: true,
+      // A trial asked for with the pass is ignored: the pass charges today.
+      trialDays: 7,
       source: 'onboarding',
       successPath: '/projects/p1',
       nowSeconds: 1_000_000,
@@ -290,7 +300,7 @@ describe('a running pass is Pro everywhere', () => {
 
   it('firstPurchaseOfferFor: a pass buyer is not a first purchase, running or not', () => {
     expect(firstPurchaseOfferFor({ ...freeRow, pro_until: PAST }, NOW, { env: {} })).toBeNull();
-    expect(firstPurchaseOfferFor({ ...freeRow, pro_until: null }, NOW, { env: {} })).toBe('welcome50');
+    expect(firstPurchaseOfferFor({ ...freeRow, pro_until: null }, NOW, { env: {} })).toBe('welcome30');
   });
 
   it('lifecycle: Pro while the pass runs, and no upsell or inactivity email', () => {
@@ -398,7 +408,6 @@ describe('review fixes: pass sessions, refunds, checkout and copy', () => {
       customerId: null,
       email: null,
       origin: 'https://app.example',
-      withTrial: false,
       nowSeconds: 1_000_000,
     });
     expect(params.allow_promotion_codes).toBe(false);
@@ -413,7 +422,8 @@ describe('review fixes: pass sessions, refunds, checkout and copy', () => {
       customerId: null,
       email: null,
       origin: 'https://app.example',
-      withTrial: true,
+      // The pass end wins over a trial: billing starts when the pass runs out.
+      trialDays: 7,
       trialEnd: 1_800_000_000,
       nowSeconds: 1_000_000,
     });

@@ -486,10 +486,10 @@ describe('GET /api/subscription-status: first_purchase_offer', () => {
     })) as any);
   });
 
-  it('is welcome50 for a free user who never bought anything', async () => {
+  it('is welcome30 for a free user who never bought anything', async () => {
     const body = await (await GET()).json();
     expect(body.hasSubscription).toBe(false);
-    expect(body.first_purchase_offer).toBe('welcome50');
+    expect(body.first_purchase_offer).toBe('welcome30');
     expect(mocks.adminFrom).toHaveBeenCalledWith('credit_purchases');
     expect(mocks.adminFrom).toHaveBeenCalledWith('generation_purchases');
   });
@@ -512,19 +512,19 @@ describe('GET /api/subscription-status: first_purchase_offer', () => {
     mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_email' });
     mocks.subscriptionsList.mockResolvedValue({ data: [] });
     const body = await (await GET()).json();
-    expect(body.first_purchase_offer).toBe('welcome50');
+    expect(body.first_purchase_offer).toBe('welcome30');
   });
 
   it('a failing Stripe customer lookup does not change the offer', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     mocks.resolveStripeCustomer.mockRejectedValue(new Error('stripe down'));
     const body = await (await GET()).json();
-    expect(body.first_purchase_offer).toBe('welcome50');
+    expect(body.first_purchase_offer).toBe('welcome30');
   });
 
   it('query budget for a never-paid user: 1 session read, the 2 ledger reads, no Stripe call beyond the customer lookup main already made', async () => {
     const body = await (await GET()).json();
-    expect(body.first_purchase_offer).toBe('welcome50');
+    expect(body.first_purchase_offer).toBe('welcome30');
     // Route's own user_usage read (resolveStripeCustomer, mocked here, adds
     // its stripe_customer_id read and one customers.list, as on main).
     expect(mocks.userFrom).toHaveBeenCalledTimes(1);

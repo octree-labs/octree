@@ -76,32 +76,48 @@ export interface OfferAssignment {
   variant: OfferVariant;
   /** Store it (a fresh PostHog answer); false for anything else. */
   persist: boolean;
+  /**
+   * Whether the experiment assigned `variant` to this account (a stored
+   * assignment or a fresh PostHog answer). False when it is only what the
+   * account is shown: a forced variant, an account from before the
+   * experiment, or a flag that could not be read. Events of the latter are
+   * tagged `unassigned` (lib/offer-v2/variant.ts `offerVariantTag`).
+   */
+  enrolled: boolean;
 }
 
 /** Pure order of the rules above; `client` is only asked when nothing else decides. */
 export async function decideOfferVariant(input: OfferAssignmentInput): Promise<OfferAssignment> {
   const env = input.env ?? process.env;
   const forced = offerVariantOverride(env.NEXT_PUBLIC_OFFER_V2);
-  if (forced) return { variant: forced, persist: false };
-  if (isOfferVariant(input.persisted)) return { variant: input.persisted, persist: false };
+  if (forced) return { variant: forced, persist: false, enrolled: false };
+  if (isOfferVariant(input.persisted)) return { variant: input.persisted, persist: false, enrolled: true };
   if (!inOfferExperiment(input.createdAt, input.since ?? OFFER_V2_SINCE)) {
-    return { variant: DEFAULT_OFFER_VARIANT, persist: false };
+    return { variant: DEFAULT_OFFER_VARIANT, persist: false, enrolled: false };
   }
   const client = input.client !== undefined ? input.client : (getPostHogServer() as FlagClient | null);
   const answer = await evaluateOfferFlag(input.userId, client);
-  return answer ? { variant: answer, persist: true } : { variant: DEFAULT_OFFER_VARIANT, persist: false };
+  return answer
+    ? { variant: answer, persist: true, enrolled: true }
+    : { variant: DEFAULT_OFFER_VARIANT, persist: false, enrolled: false };
+}
+
+/** The variant a user is shown, and whether the experiment assigned it. */
+export interface ResolvedOfferVariant {
+  variant: OfferVariant;
+  enrolled: boolean;
 }
 
 /**
- * The user's variant, assigning and storing it on the first call. `admin`
- * is the service-role client. Never throws: any failure is `control` for
- * this request.
+ * The user's variant, assigning and storing it on the first call, and
+ * whether the experiment assigned it. `admin` is the service-role client.
+ * Never throws: any failure is `control`, not enrolled, for this request.
  */
-export async function assignOfferVariant(
+export async function resolveOfferVariant(
   admin: SupabaseClient<any, any, any>,
   user: { id: string; created_at?: string | null },
   options: { env?: Record<string, string | undefined>; client?: FlagClient | null } = {}
-): Promise<OfferVariant> {
+): Promise<ResolvedOfferVariant> {
   try {
     const { data: row } = await admin.from('user_usage').select('offer_variant').eq('user_id', user.id).maybeSingle();
     const decision = await decideOfferVariant({
@@ -110,7 +126,7 @@ export async function assignOfferVariant(
       persisted: (row as { offer_variant?: unknown } | null)?.offer_variant,
       ...options,
     });
-    if (!decision.persist) return decision.variant;
+    if (!decision.persist) return { variant: decision.variant, enrolled: decision.enrolled };
 
     // First writer wins: a concurrent request that stored first decides.
     const { data: written, error } = await admin
@@ -125,13 +141,26 @@ export async function assignOfferVariant(
         offer_variant: decision.variant,
         $set: { offer_variant: decision.variant },
       });
-      return decision.variant;
+      return { variant: decision.variant, enrolled: true };
     }
+    // Nothing was written: a concurrent request stored first, or the row is
+    // missing. Enrolled only when an assignment is actually stored.
     const { data: stored } = await admin.from('user_usage').select('offer_variant').eq('user_id', user.id).maybeSingle();
     const storedVariant = (stored as { offer_variant?: unknown } | null)?.offer_variant;
-    return isOfferVariant(storedVariant) ? storedVariant : decision.variant;
+    return isOfferVariant(storedVariant)
+      ? { variant: storedVariant, enrolled: true }
+      : { variant: decision.variant, enrolled: false };
   } catch (error) {
     console.error('[offer-v2] assignment failed; control for this request:', error);
-    return DEFAULT_OFFER_VARIANT;
+    return { variant: DEFAULT_OFFER_VARIANT, enrolled: false };
   }
+}
+
+/** The variant alone (see `resolveOfferVariant`). */
+export async function assignOfferVariant(
+  admin: SupabaseClient<any, any, any>,
+  user: { id: string; created_at?: string | null },
+  options: { env?: Record<string, string | undefined>; client?: FlagClient | null } = {}
+): Promise<OfferVariant> {
+  return (await resolveOfferVariant(admin, user, options)).variant;
 }

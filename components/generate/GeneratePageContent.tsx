@@ -207,7 +207,7 @@ export function GeneratePageContent({
     entryRef.current = generateEntryFromParam(new URLSearchParams(window.location.search).get('from'));
   }, []);
 
-  // Back from the $2.99 Checkout (`/generate?purchased=1`). The webhook that
+  // Back from the single-generation Checkout (`/generate?purchased=1`). The webhook that
   // grants the credit can land a moment after the redirect, so re-read the
   // allowance now and once more shortly after.
   useEffect(() => {

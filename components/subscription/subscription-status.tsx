@@ -230,6 +230,13 @@ export function SubscriptionStatus() {
     const isPaused = subscription.effective_status === 'paused';
     const pauseScheduled = !isPaused && subscription.paused_until != null;
     const isActive = subscription.status === 'active' && !isPaused;
+    // Before the first charge: the free trial of the plan step, or a
+    // subscription whose billing was deferred to the end of a Deadline Pass.
+    // Pro is on and nothing has been charged, so it is managed like an
+    // active subscription: the Cancel button most of all, which the plan
+    // step and Checkout point to ("cancel in Settings, under Billing").
+    const isTrialing = subscription.status === 'trialing' && !isPaused;
+    const isLive = isActive || isTrialing;
     // Stripe is retrying a failed renewal charge; Pro is off until it clears.
     const isPastDue = subscription.status === 'past_due' || subscription.status === 'unpaid';
     const isCancelling = subscription.cancel_at_period_end;
@@ -246,14 +253,16 @@ export function SubscriptionStatus() {
     const price = subscription.items[0]?.price;
     const amount = price ? (price.unit_amount / 100).toFixed(2) : '0.00';
     const currency = price?.currency?.toUpperCase() || 'USD';
-    const planPeriod = describePlanPeriod(price?.recurring, periodEnd, isCancelling);
+    const planPeriod = describePlanPeriod(price?.recurring, periodEnd, isCancelling, undefined, isTrialing);
     const editCredits = usage.editCredits ?? 0;
 
     const statusLabel = isPaused
       ? 'Paused'
       : isActive
         ? 'Active'
-        : isPastDue
+        : isTrialing
+          ? 'Trial'
+          : isPastDue
           ? 'Payment failed'
           : subscription.status.charAt(0).toUpperCase() +
             subscription.status.slice(1).toLowerCase();
@@ -262,16 +271,16 @@ export function SubscriptionStatus() {
       <SettingsCard
         title="Pro"
         badge={
-          <Badge variant={isActive ? 'default' : isPastDue ? 'destructive' : 'secondary'}>
+          <Badge variant={isLive ? 'default' : isPastDue ? 'destructive' : 'secondary'}>
             {statusLabel}
           </Badge>
         }
         description={`${amount} ${currency} · ${planPeriod}`}
         action={
           <>
-            {(isActive || isPaused || pauseScheduled) && !isCancelling && (
+            {(isLive || isPaused || pauseScheduled) && !isCancelling && (
               <Button variant="outline" size="sm" onClick={() => setShowCancelDialog(true)}>
-                Cancel subscription
+                {isTrialing ? 'Cancel trial' : 'Cancel subscription'}
               </Button>
             )}
             <Button size="sm" onClick={handleManageSubscription} disabled={isManageLoading}>
@@ -304,14 +313,25 @@ export function SubscriptionStatus() {
           </Notice>
         )}
 
-        {isCancelling && (
-          <Notice tone="orange" icon={<AlertCircle />}>
-            Your subscription ends on {periodEnd.toLocaleDateString()}.
+        {isTrialing && !isCancelling && (
+          <Notice tone="neutral" icon={<AlertCircle />}>
+            Nothing is charged until {periodEnd.toLocaleDateString()}. Your plan starts then at {amount} {currency}.
+            Cancel before then and you pay nothing.
           </Notice>
         )}
 
-        <SettingsRow label="Billing period">
-          {periodStart.toLocaleDateString()} – {periodEnd.toLocaleDateString()}
+        {isCancelling && (
+          <Notice tone="orange" icon={<AlertCircle />}>
+            {isTrialing
+              ? `Cancelled. You keep Pro until ${periodEnd.toLocaleDateString()} and nothing will be charged.`
+              : `Your subscription ends on ${periodEnd.toLocaleDateString()}.`}
+          </Notice>
+        )}
+
+        <SettingsRow label={isTrialing ? 'Free until' : 'Billing period'}>
+          {isTrialing
+            ? periodEnd.toLocaleDateString()
+            : `${periodStart.toLocaleDateString()} – ${periodEnd.toLocaleDateString()}`}
         </SettingsRow>
 
         <SettingsRow
@@ -324,7 +344,7 @@ export function SubscriptionStatus() {
         >
           {hasUnlimitedAccess ? (
             'Unlimited'
-          ) : isActive ? (
+          ) : isLive ? (
             <UsageMeter used={usage.monthlyEditCount} limit={PRO_MONTHLY_EDIT_LIMIT} />
           ) : (
             `${usage.editCount} used`
@@ -409,7 +429,7 @@ export function SubscriptionStatus() {
 
       <SettingsCard
         title="Upgrade to Pro"
-        description="More AI edits every month, unlimited projects and citations."
+        description={`${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, PDF and ZIP export, and full documents generated from a prompt.`}
       >
         <form onSubmit={handleCheckout} className="space-y-4 px-6 py-5">
           <PlanPicker

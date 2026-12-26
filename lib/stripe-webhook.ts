@@ -17,7 +17,8 @@ import { STRIPE_PRICE_IDS } from '@/lib/stripe-config';
 import { PRICE_LOOKUP_KEYS, PRICE_METADATA_KEY, isPriceLookupKey } from '@/lib/stripe-prices';
 import { baseLookupKey } from '@/lib/regional-pricing';
 import { isMissingExportUnlockSchema } from '@/lib/export-unlock';
-import { isOfferVariant, type OfferVariant } from '@/lib/offer-v2/variant';
+import { UNASSIGNED_OFFER_VARIANT, isOfferVariant, type OfferVariant, type OfferVariantTag } from '@/lib/offer-v2/variant';
+import { subscriptionPeriodIso } from '@/lib/stripe-subscription';
 
 /** One server-side analytics event with its typed properties. */
 export type ServerAnalyticsEvent = {
@@ -25,6 +26,9 @@ export type ServerAnalyticsEvent = {
 }[AnalyticsEvent];
 
 type SubscriptionInterval = AnalyticsEventProperties['subscription_started']['interval'];
+
+const DELINQUENT_STATUSES = new Set(['past_due', 'unpaid']);
+const RECOVERABLE_STATUSES = new Set(['past_due', 'unpaid', 'incomplete']);
 
 const PLAN_BY_LOOKUP_KEY: Record<string, CheckoutPlan> = {
   [PRICE_LOOKUP_KEYS.monthly]: 'monthly',
@@ -68,12 +72,34 @@ export function checkoutAttributionFromMetadata(
   return attribution;
 }
 
-/** `metadata.offer_variant` (the `onboarding-offer-v2` variant at checkout), when valid. */
+/**
+ * The `onboarding-offer-v2` variant the buyer was shown at checkout
+ * (`metadata.offer_variant`), when valid. For what a page displays (the
+ * guarantee on /success); events use `offerVariantFromMetadata`.
+ */
+export function shownOfferVariantFromMetadata(metadata: Stripe.Metadata | null | undefined): OfferVariant | null {
+  const value = metadata?.offer_variant;
+  return isOfferVariant(value) ? value : null;
+}
+
+/**
+ * `offer_variant` for an analytics event about this checkout: the arm when
+ * the experiment assigned it, `unassigned` when the checkout says it did not
+ * (`metadata.offer_enrolled === '0'`, lib/checkout-plans.ts). Objects from
+ * before that key existed carry only the variant and keep it.
+ */
 export function offerVariantFromMetadata(
   metadata: Stripe.Metadata | null | undefined
-): { offer_variant?: OfferVariant } {
-  const value = metadata?.offer_variant;
-  return isOfferVariant(value) ? { offer_variant: value } : {};
+): { offer_variant?: OfferVariantTag } {
+  const variant = shownOfferVariantFromMetadata(metadata);
+  if (!variant) return {};
+  return { offer_variant: metadata?.offer_enrolled === '0' ? UNASSIGNED_OFFER_VARIANT : variant };
+}
+
+/** Days of free trial the checkout granted (`metadata.trial_days`, lib/checkout-plans.ts); 0 for none. */
+export function trialDaysFromMetadata(metadata: Stripe.Metadata | null | undefined): number {
+  const days = Number.parseInt(String(metadata?.trial_days ?? ''), 10);
+  return Number.isInteger(days) && days > 0 ? days : 0;
 }
 
 /** `metadata.plan` when it names a recurring plan; the Checkout Session wrote it. */
@@ -90,30 +116,42 @@ function intervalFromPrice(price: Stripe.Price | null | undefined): Subscription
 }
 
 /**
- * The `subscription_started` properties for a paid Checkout Session. The
- * line item is fetched from Stripe because the webhook payload does not
- * include it; any failure degrades to `unknown` rather than throwing.
+ * The price a Checkout Session sold. The line item is fetched from Stripe
+ * because the webhook payload does not include it; any failure is null.
  */
-export async function describeCheckoutSessionPlan(
+async function checkoutSessionPrice(
   stripe: Pick<Stripe, 'checkout'>,
   session: Stripe.Checkout.Session
-): Promise<AnalyticsEventProperties['subscription_started']> {
-  let price: Stripe.Price | null | undefined;
+): Promise<Stripe.Price | null> {
   try {
     const items = await stripe.checkout.sessions.listLineItems(session.id, {
       limit: 1,
       expand: ['data.price'],
     });
-    price = items.data[0]?.price;
+    return items.data[0]?.price ?? null;
   } catch (error) {
     console.error('Could not read checkout line items for analytics:', error);
+    return null;
   }
+}
 
+/** The price is the truth; the object's own metadata fills in when the price is not known. */
+function planOf(price: Stripe.Price | null | undefined, metadata: Stripe.Metadata | null | undefined) {
   const fromPrice = planFromPrice(price);
+  return fromPrice === 'unknown' ? (subscriptionPlanFromMetadata(metadata) ?? 'unknown') : fromPrice;
+}
+
+/**
+ * The `subscription_started` properties for a paid Checkout Session; any
+ * failure degrades to `unknown` rather than throwing.
+ */
+export async function describeCheckoutSessionPlan(
+  stripe: Pick<Stripe, 'checkout'>,
+  session: Stripe.Checkout.Session
+): Promise<AnalyticsEventProperties['subscription_started']> {
+  const price = await checkoutSessionPrice(stripe, session);
   return {
-    // The price is the truth; the session's own metadata fills in when the
-    // line-item read failed.
-    plan: fromPrice === 'unknown' ? (subscriptionPlanFromMetadata(session.metadata) ?? 'unknown') : fromPrice,
+    plan: planOf(price, session.metadata),
     interval: intervalFromPrice(price),
     amount: typeof session.amount_total === 'number' ? session.amount_total / 100 : null,
     currency: session.currency ? session.currency.toUpperCase() : null,
@@ -122,8 +160,85 @@ export async function describeCheckoutSessionPlan(
   };
 }
 
-const DELINQUENT_STATUSES = new Set(['past_due', 'unpaid']);
-const RECOVERABLE_STATUSES = new Set(['past_due', 'unpaid', 'incomplete']);
+/**
+ * The `trial_started` properties for a Checkout Session that completed with
+ * the free trial (`metadata.trial_days`, nothing charged), or null for any
+ * other session: a paid one, or a subscription bought during a Deadline
+ * Pass, whose first charge is only deferred. `amount` is the plan's price,
+ * not the session total (which is 0).
+ */
+export async function describeCheckoutSessionTrial(
+  stripe: Pick<Stripe, 'checkout'>,
+  session: Stripe.Checkout.Session
+): Promise<AnalyticsEventProperties['trial_started'] | null> {
+  const trialDays = trialDaysFromMetadata(session.metadata);
+  if (session.mode !== 'subscription' || session.payment_status !== 'no_payment_required' || trialDays === 0) {
+    return null;
+  }
+  const price = await checkoutSessionPrice(stripe, session);
+  return {
+    plan: planOf(price, session.metadata),
+    interval: intervalFromPrice(price),
+    trial_days: trialDays,
+    amount: typeof price?.unit_amount === 'number' ? price.unit_amount / 100 : null,
+    currency: (price?.currency ?? session.currency)?.toUpperCase() ?? null,
+    ...checkoutAttributionFromMetadata(session.metadata),
+    ...offerVariantFromMetadata(session.metadata),
+  };
+}
+
+/** How far a trial end and the start of the first paid period may differ and still be the same moment. */
+const TRIAL_END_TOLERANCE_SECONDS = 60 * 60;
+
+/**
+ * The `subscription_started` properties for the first charge of a
+ * subscription that began with a trial period, or null for any other event.
+ * Pure: everything is read from the `customer.subscription.updated` payload.
+ *
+ * Two transitions are a first charge:
+ * - `trialing` -> `active`: the trial ended and the card was charged;
+ * - `past_due` / `unpaid` -> `active` while the current billing period is
+ *   still the one that began when the trial ended: the first charge failed
+ *   and a retry went through.
+ *
+ * A trial that is cancelled ends in `customer.subscription.deleted` and
+ * never gets here. `amount` is the plan's price before tax (the invoice is
+ * not in the payload).
+ */
+export function trialConversionFromEvent(event: {
+  type: string;
+  data: {
+    object: Stripe.Subscription;
+    previous_attributes?: Partial<Stripe.Subscription> | null;
+  };
+}): AnalyticsEventProperties['subscription_started'] | null {
+  if (event.type !== 'customer.subscription.updated') return null;
+  const subscription = event.data.object;
+  const previous = event.data.previous_attributes?.status;
+  if (subscription.status !== 'active' || typeof previous !== 'string') return null;
+
+  let firstCharge = previous === 'trialing';
+  if (!firstCharge && DELINQUENT_STATUSES.has(previous) && typeof subscription.trial_end === 'number') {
+    const periodStart = Date.parse(subscriptionPeriodIso(subscription).start ?? '') / 1000;
+    firstCharge =
+      Number.isFinite(periodStart) && Math.abs(periodStart - subscription.trial_end) <= TRIAL_END_TOLERANCE_SECONDS;
+  }
+  if (!firstCharge) return null;
+
+  const price = subscription.items?.data?.[0]?.price;
+  const trialDays = trialDaysFromMetadata(subscription.metadata);
+  return {
+    plan: planOf(price, subscription.metadata),
+    interval: intervalFromPrice(price),
+    amount: typeof price?.unit_amount === 'number' ? price.unit_amount / 100 : null,
+    currency: price?.currency ? price.currency.toUpperCase() : null,
+    from_trial: true,
+    ...(trialDays > 0 ? { trial_days: trialDays } : {}),
+    ...checkoutAttributionFromMetadata(subscription.metadata),
+    ...offerVariantFromMetadata(subscription.metadata),
+  };
+}
+
 
 export type SubscriptionUpdatedEvent = {
   type: string;
@@ -274,7 +389,7 @@ export async function recordStripeEvent(
 /**
  * The generation credits a Checkout Session bought, or 0 when it is not a
  * paid, payment-mode session carrying `metadata.generation_credits`
- * (app/api/checkout-session sets that for the $2.99 one-off).
+ * (app/api/checkout-session sets that for the single-generation one-off).
  */
 export function generationCreditsFromSession(
   session: Pick<Stripe.Checkout.Session, 'mode' | 'payment_status' | 'metadata'>
@@ -351,6 +466,25 @@ export async function trackPurchaseFromCheckoutSession(
   });
 
   return true;
+}
+
+/**
+ * The Reddit `Purchase` conversion for a trial that turned into a paid
+ * subscription (`trialConversionFromEvent`): the checkout that started it
+ * sent none, because nothing was charged. The subscription id is the
+ * conversion id, so one subscription is one purchase.
+ */
+export async function trackPurchaseFromTrialConversion(
+  subscription: Pick<Stripe.Subscription, 'id' | 'metadata'>,
+  conversion: Pick<AnalyticsEventProperties['subscription_started'], 'amount' | 'currency'>
+): Promise<void> {
+  await trackRedditConversion({
+    eventName: 'Purchase',
+    conversionId: subscription.id,
+    externalId: subscription.metadata?.user_id || undefined,
+    value: conversion.amount ?? undefined,
+    currency: conversion.currency ?? undefined,
+  });
 }
 
 /*
@@ -461,7 +595,7 @@ export async function grantCreditsFromCheckoutSession(
  * The project a Checkout Session unlocks export for, or null when it is
  * not a paid, payment-mode session carrying a uuid in
  * `metadata.export_project_id` (app/api/checkout-session sets that for the
- * $4.99 `export_single`). A non-uuid is ignored rather than passed to the
+ * one-off `export_single`). A non-uuid is ignored rather than passed to the
  * RPC, where it would fail the uuid cast (22P02), return 500 and be retried
  * by Stripe forever.
  *

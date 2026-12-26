@@ -8,8 +8,8 @@ export const PRO_MONTHLY_EDIT_LIMIT = 500;
 // only ever grants one free generation) and lib/stripe-prices.ts.
 export const FREE_GENERATION_ALLOWANCE = 1;
 export const GENERATE_SINGLE_PRICE = {
-  amount: 2.99,
-  price: '$2.99',
+  amount: 8.99,
+  price: '$8.99',
   lookupKey: 'octree_generate_single',
   productName: 'One AI document generation',
 } as const;
@@ -18,8 +18,8 @@ export const GENERATE_SINGLE_PRICE = {
 // Pro. Keep in sync with lib/stripe-prices.ts (octree_export_single) and
 // supabase/migrations/20261021150000_project_export_unlocks.sql.
 export const EXPORT_SINGLE_PRICE = {
-  amount: 4.99,
-  price: '$4.99',
+  amount: 14.99,
+  price: '$14.99',
   lookupKey: 'octree_export_single',
   productName: 'Octree — Export this document',
 } as const;
@@ -36,8 +36,8 @@ export const EXPORT_SINGLE_PRICE = {
 // supabase/migrations/20261130000000_deadline_pass.sql.
 export const PRO_PASS_DAYS = 7;
 export const DEADLINE_PASS_PRICE = {
-  amount: 4.99,
-  price: '$4.99',
+  amount: 14.99,
+  price: '$14.99',
   days: PRO_PASS_DAYS,
   lookupKey: 'octree_deadline_pass_7d',
   productName: 'Octree Deadline Pass (7 days of Pro)',
@@ -61,6 +61,25 @@ export const OFFER_V2_SINCE = '2026-11-26T00:00:00Z';
 /** The money-back window shown with the offer (paywall, Checkout, /success, refund policy). */
 export const MONEY_BACK_GUARANTEE_DAYS = 7;
 
+/**
+ * The free trial a new sign-up gets on the onboarding plan step: this many
+ * days of Pro on the monthly or annual plan with a card on file, first
+ * charge when it ends (lib/trial.ts decides who is eligible, on the server).
+ * It is the one introductory offer of the plan step: a trial checkout never
+ * also carries a discount. 0 switches the trial off everywhere; so does
+ * ONBOARDING_TRIAL_ENABLED=false at run time.
+ *
+ * History: the first trial (3 days) was removed on 2026-03-03; it came back
+ * on 2026-12-26 at 7 days, when the plan step had no way to see a result
+ * before paying $29.97.
+ */
+export const PRO_TRIAL_DAYS = 7;
+
+/** Terms and privacy live on the marketing site; the refund policy is an app page. */
+export const TERMS_URL = 'https://www.useoctree.com/terms';
+export const PRIVACY_URL = 'https://www.useoctree.com/privacy';
+export const REFUND_POLICY_PATH = '/refund-policy';
+
 // Free first export: every account's first PDF/ZIP export is free (recorded
 // as a project_export_unlocks row with source 'free_first', so that project
 // stays exportable); from the second export on the paywall applies. Kill
@@ -78,6 +97,13 @@ export const FREE_FIRST_EXPORT_ENABLED = true;
  * -> $237, semester $29 -> $87); subscribers from before that are moved to the
  * new prices by scripts/price-change-migrate.ts after a 30-day notice. The
  * $4.99/week plan is retired for new purchases and has no entry here.
+ *
+ * The one-off purchases followed on 2026-12-26 (credit pack $5 -> $15, single
+ * generation $2.99 -> $8.99, export unlock and Deadline Pass $4.99 -> $14.99).
+ * Left at the old prices they undercut the plans they sit next to: 100
+ * credits that never expire cost less than 100 of Pro's monthly edits, and
+ * four stacked passes cost less than a month. Nobody is migrated: a one-off
+ * already bought stays bought.
  */
 export const PRO_PLANS = {
   monthly: {
@@ -99,16 +125,19 @@ export const PRO_PLANS = {
     badge: 'Save 34%',
     billingNote: 'Just $19.75 a month, billed yearly. Cancel anytime.',
   },
+  // A subscription like the other two: it renews every 4 months. Named a
+  // "plan", never a "pass" (the Deadline Pass below is the one thing here
+  // that does not renew), and every surface says that it renews.
   semester: {
     id: 'semester',
-    label: 'Semester pass',
+    label: 'Semester plan',
     amount: 87,
     price: '$87',
     interval: '4 months',
-    intervalLabel: 'per 4 months',
-    tagline: '4 months of Pro for the term',
+    intervalLabel: 'every 4 months',
+    tagline: 'Renews every 4 months until you cancel',
     badge: 'Student offer',
-    billingNote: 'Billed every 4 months. Cancel anytime.',
+    billingNote: 'Billed every 4 months. Renews until you cancel.',
   },
 } as const;
 
@@ -119,9 +148,9 @@ export const CREDIT_PACKS = {
   credits_100: {
     id: 'credits_100',
     credits: 100,
-    amount: 5,
-    price: '$5',
-    label: '100 AI edits for $5',
+    amount: 15,
+    price: '$15',
+    label: '100 AI edits for $15',
     note: 'One-time purchase. Credits never expire and are used after your plan allowance.',
   },
 } as const;
@@ -188,11 +217,13 @@ export const NON_LATEX_FILE_CONTENT = (fileName: string, projectTitle: string, f
 
 // What the paywall dialog promises. Keep in sync with the limits above and
 // with the gates in lib/subscription/features.ts.
+// Only what the free plan does not have: projects and files are unlimited on
+// every plan, so they are not a Pro feature and are not listed.
 export const PRO_FEATURES = [
   `${PRO_MONTHLY_EDIT_LIMIT} AI edits a month`,
   'Export your project as PDF or ZIP',
   'Generate full documents from a prompt',
-  'Unlimited projects and files',
+  'ATS check of your resume against a job description',
 ] as const;
 
 /**

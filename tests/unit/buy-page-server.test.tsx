@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 /**
- * app/buy/page.tsx: the server render decides the auto offer. An explicit
- * `?offer=` skips the lookup; a signed-out (or lapsed) session and any
- * failure render the page without an offer; the lookup asks no Stripe API.
+ * app/buy/page.tsx: the server render decides the offer. Without `?offer=`
+ * a first-time buyer gets the first-purchase offer; an explicit `?offer=`
+ * (an email link) is shown to a first-time buyer only, because checkout
+ * applies it to nobody else; a signed-out (or lapsed) session renders the
+ * page without an offer; the lookup asks no Stripe API.
  */
 
 const mocks = vi.hoisted(() => ({
@@ -57,15 +59,48 @@ describe('/buy server render', () => {
   });
 
   it('auto-offers to a never-paid user: auth, one user_usage read, two ledger reads', async () => {
-    expect(await renderProps()).toEqual({ plan: null, offer: null, autoOffer: 'welcome50' });
+    expect(await renderProps()).toEqual({ plan: null, offer: null, autoOffer: 'welcome30' });
     expect(mocks.getUser).toHaveBeenCalledTimes(1);
     expect(mocks.sessionFrom).toHaveBeenCalledTimes(1);
     expect(mocks.adminFrom).toHaveBeenCalledTimes(2);
   });
 
-  it('an explicit ?offer= skips the lookup entirely', async () => {
+  it('an explicit ?offer= is shown to a first-time buyer, and wins over the auto offer', async () => {
+    expect(await renderProps({ offer: 'welcome30' })).toEqual({ plan: null, offer: 'welcome30', autoOffer: null });
+    // The link in an email sent before the offer changed keeps its 50%.
     expect(await renderProps({ offer: 'welcome50' })).toEqual({ plan: null, offer: 'welcome50', autoOffer: null });
-    expect(mocks.createClient).not.toHaveBeenCalled();
+  });
+
+  it('an explicit ?offer= is dropped for someone who has bought before: no banner checkout would not honour', async () => {
+    mocks.usageRow.mockResolvedValue({ data: { ...freeRow(), stripe_customer_id: 'cus_1' }, error: null });
+    expect(await renderProps({ offer: 'welcome50' })).toEqual({ plan: null, offer: null, autoOffer: null });
+
+    // A one-off purchase on record counts too (the ledgers).
+    mocks.usageRow.mockResolvedValue({ data: freeRow(), error: null });
+    mocks.adminFrom.mockImplementation(() => ({
+      select: () => ({ eq: () => ({ limit: async () => ({ data: [{ id: 'purchase_1' }], error: null }) }) }),
+    }));
+    expect(await renderProps({ offer: 'welcome30' })).toEqual({ plan: null, offer: null, autoOffer: null });
+  });
+
+  it('keeps an explicit ?offer= when the rule could not be read: checkout decides then', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mocks.usageRow.mockResolvedValue({ data: null, error: { message: 'boom' } });
+    expect(await renderProps({ offer: 'welcome30' })).toEqual({ plan: null, offer: 'welcome30', autoOffer: null });
+  });
+
+  it('with the offer switched off, a link still shows its discount to a first-time buyer and nothing is auto-offered', async () => {
+    vi.stubEnv('FIRST_PURCHASE_OFFER_ENABLED', 'false');
+    try {
+      expect(await renderProps()).toEqual({ plan: null, offer: null, autoOffer: null });
+      expect(await renderProps({ offer: 'welcome50' })).toEqual({ plan: null, offer: 'welcome50', autoOffer: null });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('ignores an unknown offer id', async () => {
+    expect(await renderProps({ offer: 'free-forever' })).toEqual({ plan: null, offer: null, autoOffer: 'welcome30' });
   });
 
   it('renders without an offer for a signed-out session', async () => {

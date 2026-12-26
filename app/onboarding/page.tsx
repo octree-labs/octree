@@ -35,9 +35,10 @@ import {
   START_STEP,
 } from './constants';
 import { OctreeLogo, OctreeWordmark } from '@/components/icons/octree-logo';
-import { ONBOARDING_PAYWALL_REQUIRED, PRO_MONTHLY_EDIT_LIMIT } from '@/data/constants';
+import { ONBOARDING_PAYWALL_REQUIRED } from '@/data/constants';
 import { PlanPicker, type PickerPlan } from '@/components/subscription/plan-picker';
-import { createCheckoutSession } from '@/lib/requests/subscription';
+import { CheckoutError, createCheckoutSession, isTrialUnavailable } from '@/lib/requests/subscription';
+import { recordPaywallHit } from '@/lib/requests/paywall';
 import { getUserUsageStatus, upsertUserUsage } from '@/lib/requests/user';
 import { Skeleton } from '@/components/ui/skeleton';
 import { completeFreeOnboarding } from '@/lib/requests/onboarding';
@@ -45,32 +46,22 @@ import { AuthMarketingSection } from '@/components/auth/auth-marketing-section';
 import { StartWithDocument } from '@/components/onboarding/start-with-document';
 import { hasFinishedOnboarding, onboardingPaywallApplies, safeNextPath } from '@/lib/onboarding/paywall-gate';
 import { PlanStepActions } from './components/plan-step-actions';
-import { OfferV2Plans } from '@/components/subscription/offer-v2-plans';
-import { useCountdown, useOffer } from '@/hooks/use-offer';
+import { OfferV2Plans, OfferV2Reassurance } from '@/components/subscription/offer-v2-plans';
+import { useOffer } from '@/hooks/use-offer';
 import { useRegionalPricing } from '@/hooks/use-regional-pricing';
-import { CHECKOUT_OFFERS, discountedAmount } from '@/lib/checkout-offers';
 import {
   OFFER_HEADLINE,
   OFFER_SUBHEADLINE,
+  guaranteeShort,
+  offerHighlights,
   offerPlanCopy,
+  planHasGuarantee,
   type OfferPlan,
 } from '@/lib/offer-v2/offer';
+import { offerVariantTag } from '@/lib/offer-v2/variant';
+import { planChargeLine, planHasTrial, trialCta, trialSteps } from '@/lib/plan-copy';
 import { AnalyticsEvents } from '@/lib/analytics/events';
 import { track } from '@/lib/analytics/track';
-
-// What Pro adds over the free plan, kept to three lines (see app/onboarding/components/feature-list.tsx for the full list).
-const PRO_HIGHLIGHTS = [
-  'AI writes and edits your LaTeX from a prompt',
-  'Catches errors and suggests one-click fixes',
-  'Finds and inserts citations from your references',
-];
-
-// Under the onboarding paywall Pro is the only way in, so say what it costs
-// you not to have it: the limits and the export.
-const PAYWALL_HIGHLIGHTS = [
-  ...PRO_HIGHLIGHTS,
-  `${PRO_MONTHLY_EDIT_LIMIT} AI edits a month, plus PDF and ZIP export`,
-];
 
 export default function OnboardingPage() {
   const [currentStep, setCurrentStep] = useState(0);
@@ -92,27 +83,19 @@ export default function OnboardingPage() {
   const offer = useOffer({ enabled: currentStep === PLAN_STEP });
   const isOfferV2 = offer?.variant === 'offer_v2';
   const pricing = useRegionalPricing();
-  const deadline = isOfferV2 ? offer?.deadline ?? null : null;
-  const deadlineMsLeft = useCountdown(deadline?.endsAt);
-  // The first-purchase offer applies only while its real deadline runs.
-  const deadlineOffer = deadline && deadlineMsLeft !== null && deadlineMsLeft > 0 ? deadline.offer : null;
-  const [v2Plan, setV2Plan] = useState<OfferPlan | null>(null);
+  // The free trial the server granted this user (GET /api/offer), in both
+  // arms. Trial wording is shown only while it is set; if the checkout
+  // route then says the account does not get one, it is dropped for the
+  // rest of the visit and the plans show what they charge today.
+  const [trialDenied, setTrialDenied] = useState(false);
+  const trialDays = trialDenied ? 0 : offer?.trial?.days ?? 0;
+  // offer_v2 leads with the annual plan; there is no countdown and no
+  // discount on this step, so the selection never changes by itself.
+  const [v2Plan, setV2Plan] = useState<OfferPlan>('annual');
   const [passRevealed, setPassRevealed] = useState(false);
-  // Annual first; while the sign-up offer runs, its plan (monthly) is preselected.
-  const defaultV2Plan: OfferPlan = deadlineOffer ? 'monthly' : 'annual';
-  const selectedV2Plan: OfferPlan = v2Plan ?? defaultV2Plan;
-  // Fix the default into state once the offer is known, so the countdown
-  // running out only drops the discount and never switches the plan.
-  useEffect(() => {
-    if (isOfferV2 && v2Plan === null) setV2Plan(defaultV2Plan);
-  }, [isOfferV2, v2Plan, defaultV2Plan]);
-  const v2Plans = useMemo(() => {
-    const percentOff = deadlineOffer ? CHECKOUT_OFFERS[deadlineOffer].percentOff : 0;
-    const firstMonth = deadlineOffer
-      ? { price: `$${discountedAmount(pricing.proPlans.monthly.amount, percentOff).toFixed(2)}`, percentOff }
-      : null;
-    return offerPlanCopy(pricing, firstMonth);
-  }, [pricing, deadlineOffer]);
+  const v2Plans = useMemo(() => offerPlanCopy(pricing, { trialDays }), [pricing, trialDays]);
+  const selectedPlan = isOfferV2 ? v2Plan : plan;
+  const hasTrial = planHasTrial(selectedPlan, trialDays);
   // With the paywall on the "Start with your document" step is never reached
   // (it followed the free path); paid users land on the dashboard's empty
   // state, which offers the same options.
@@ -217,13 +200,20 @@ export default function OnboardingPage() {
     // Special handling for step 1 (subscription step)
     if (currentStep === PLAN_STEP) {
       setIsSubmitting(true);
+      // The visit is dated again from this click: a checkout opened here
+      // lives just under a day and has its own recovery email, and the
+      // plan-step reminder waits 25 hours from the latest visit, so it can
+      // never go out while that checkout is still open
+      // (lib/lifecycle/select.ts). Fire-and-forget; never throws.
+      if (paywallRequired) void recordPaywallHit('onboarding', 'onboarding_required');
       try {
-        const checkoutPlan = isOfferV2 ? selectedV2Plan : plan;
         const checkoutUrl = await createCheckoutSession({
-          plan: checkoutPlan,
-          withTrial: false,
+          plan: selectedPlan,
+          // Asked for only when the page showed trial wording for this plan;
+          // the route grants it or refuses the checkout (never charges today
+          // someone who was promised a free week).
+          withTrial: hasTrial,
           source: 'onboarding',
-          ...(isOfferV2 && deadlineOffer && checkoutPlan === 'monthly' ? { offer: deadlineOffer } : {}),
           ...(paywallRequired ? { onboardingPaywall: true } : {}),
           ...(nextPath ? { successPath: nextPath } : {}),
         });
@@ -241,8 +231,21 @@ export default function OnboardingPage() {
         window.location.href = checkoutUrl;
         return;
       } catch (error) {
+        if (isTrialUnavailable(error)) {
+          // The server's answer: no trial for this account. Drop the trial
+          // wording; the button now says what the plan charges today.
+          setTrialDenied(true);
+          toast.info(error.message);
+          setIsSubmitting(false);
+          return;
+        }
         console.error('Failed to create checkout session:', error);
-        toast.error('Failed to start checkout. Please try again.');
+        // A 409 carries the reason in words the user can act on (already subscribed).
+        toast.error(
+          error instanceof CheckoutError && error.status === 409
+            ? error.message
+            : 'Failed to start checkout. Please try again.'
+        );
         setIsSubmitting(false);
         return;
       }
@@ -377,19 +380,18 @@ export default function OnboardingPage() {
               <div className="mt-4">
                 <OfferV2Plans
                   plans={v2Plans}
-                  plan={selectedV2Plan}
+                  plan={v2Plan}
                   onPlanChange={setV2Plan}
-                  deadlineMsLeft={deadlineOffer ? deadlineMsLeft : null}
-                  deadlineLabel={deadlineOffer ? CHECKOUT_OFFERS[deadlineOffer].label : undefined}
-                  proofCount={offer.proof?.count ?? null}
-                  passRevealed={passRevealed || selectedV2Plan === 'deadline_pass'}
+                  // Not next to a free trial: seven paid days beside seven free ones.
+                  passAvailable={trialDays === 0}
+                  passRevealed={passRevealed || v2Plan === 'deadline_pass'}
                   onRevealPass={() => {
                     setPassRevealed(true);
                     setV2Plan('deadline_pass');
                     track(AnalyticsEvents.PAYWALL_DOWNSELL_SHOWN, {
                       placement: 'onboarding',
                       offers: ['pass'],
-                      offer_variant: 'offer_v2',
+                      offer_variant: offerVariantTag('offer_v2', offer.enrolled),
                       feature: 'onboarding',
                     });
                   }}
@@ -404,29 +406,33 @@ export default function OnboardingPage() {
             <div className="space-y-1.5">
               <h2 className="text-2xl font-semibold leading-none tracking-tight">Write better papers, faster</h2>
               <p className="text-sm text-muted-foreground">
-                {paywallRequired
-                  ? 'Pick a plan to start writing with Octree Pro.'
-                  : 'Stop wrestling with LaTeX. Let AI handle the formatting.'}
+                {trialDays > 0
+                  ? `Monthly and Annual start with ${trialDays} days free.`
+                  : paywallRequired
+                    ? 'Pick a plan to start writing with Octree Pro.'
+                    : 'Stop wrestling with LaTeX. Let AI handle the formatting.'}
               </p>
             </div>
-            <div className="relative mt-4 space-y-4 rounded-lg border border-border bg-blue-50/50 p-4">
+            {/* What you get, then the plans; the charge line and the button
+                follow directly (PlanStepActions). Three lines on purpose: the
+                button must stay in view. */}
+            <ul className="mt-4 space-y-1.5">
+              {offerHighlights().map((text) => (
+                <li key={text} className="flex gap-2 text-sm text-muted-foreground">
+                  <Check className="mt-0.5 size-4 shrink-0 text-primary" />
+                  {text}
+                </li>
+              ))}
+            </ul>
+            <div className="relative mt-4 rounded-lg border border-border bg-blue-50/50 p-4">
               <PlanPicker
                 plan={plan}
                 onPlanChange={setPlan}
                 source="onboarding"
                 hideCredits
                 disabled={isSubmitting}
+                trialDays={trialDays}
               />
-
-              {/* Short on purpose: the buttons below must stay in view. */}
-              <ul className="space-y-2">
-                {(paywallRequired ? PAYWALL_HIGHLIGHTS : PRO_HIGHLIGHTS).map((text) => (
-                  <li key={text} className="flex gap-2 text-sm text-muted-foreground">
-                    <Check className="mt-0.5 size-4 shrink-0 text-primary" />
-                    {text}
-                  </li>
-                ))}
-              </ul>
             </div>
           </>
         );
@@ -481,12 +487,29 @@ export default function OnboardingPage() {
               {currentStep === PLAN_STEP && (
                 <PlanStepActions
                   offerVariant={offer?.variant ?? null}
-                  ctaLabel={isOfferV2 ? `${v2Plans[selectedV2Plan].cta} →` : undefined}
+                  offerEnrolled={offer?.enrolled === true}
+                  trialDays={trialDays}
+                  ctaLabel={
+                    isOfferV2
+                      ? `${v2Plans[v2Plan].cta} →`
+                      : hasTrial
+                        ? `${trialCta(plan, trialDays)} →`
+                        : undefined
+                  }
+                  chargeLine={offer ? planChargeLine({ plan: selectedPlan, catalog: pricing, trialDays }) : undefined}
+                  guarantee={isOfferV2 && planHasGuarantee(v2Plan, trialDays) ? guaranteeShort() : null}
                   paywallRequired={paywallRequired}
                   isSubmitting={isSubmitting}
                   onCheckout={handleNext}
                   onContinueFree={handleContinueFree}
                   onSignOut={handleLogout}
+                />
+              )}
+              {/* offer_v2, below the button: reading matter, not needed to buy. */}
+              {currentStep === PLAN_STEP && offer && isOfferV2 && (
+                <OfferV2Reassurance
+                  trialSteps={trialSteps({ plan: v2Plan, catalog: pricing, trialDays })}
+                  proofCount={offer.proof?.count ?? null}
                 />
               )}
               {currentStep !== START_STEP && currentStep !== PLAN_STEP && (

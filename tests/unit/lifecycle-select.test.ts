@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import {
   eligibleSince,
@@ -10,6 +10,7 @@ import {
 } from '@/lib/lifecycle/select';
 import { SCHEDULED_LIFECYCLE_TEMPLATES } from '@/lib/email/lifecycle';
 import { enabledTemplates } from '@/lib/lifecycle/config';
+import { unlimitedEditEmails } from '@/lib/paywall';
 
 // 14:30 UTC, the cron's scheduled time.
 const NOW = new Date('2026-10-18T14:30:00Z');
@@ -176,7 +177,7 @@ describe('winback', () => {
   });
 
   it('is off unless LIFECYCLE_WINBACK_ENABLED=true', () => {
-    expect(enabledTemplates({})).toEqual(new Set(['limit_hit', 'pro_inactive', 'warm_lead_offer']));
+    expect(enabledTemplates({})).toEqual(new Set(['limit_hit', 'pro_inactive', 'warm_lead_offer', 'plan_step_reminder']));
     expect(enabledTemplates({ LIFECYCLE_WINBACK_ENABLED: 'false' }).has('winback')).toBe(false);
     expect(enabledTemplates({ LIFECYCLE_WINBACK_ENABLED: 'true' }).has('winback')).toBe(true);
   });
@@ -205,10 +206,10 @@ describe('welcome and day7 pause', () => {
       expect(enabled.has('day7'), value).toBe(false);
     }
     expect(enabledTemplates({ LIFECYCLE_WELCOME_ENABLED: 'true' })).toEqual(
-      new Set(['welcome', 'limit_hit', 'pro_inactive', 'warm_lead_offer'])
+      new Set(['welcome', 'limit_hit', 'pro_inactive', 'warm_lead_offer', 'plan_step_reminder'])
     );
     expect(enabledTemplates({ LIFECYCLE_DAY7_ENABLED: 'true' })).toEqual(
-      new Set(['day7', 'limit_hit', 'pro_inactive', 'warm_lead_offer'])
+      new Set(['day7', 'limit_hit', 'pro_inactive', 'warm_lead_offer', 'plan_step_reminder'])
     );
   });
 
@@ -438,6 +439,14 @@ describe('warm_lead_offer', () => {
     expect(select([lead({ email: null })]).eligible.warm_lead_offer).toHaveLength(0);
   });
 
+  it('ignores a hit on the onboarding plan step: that visitor is offered the trial there, not this discount', () => {
+    expect(eligibleSince(lead(hit(2 * HOUR, 'onboarding_required', 'onboarding')), 'warm_lead_offer', NOW)).toBeNull();
+    // Also for someone who has finished onboarding since.
+    expect(
+      eligibleSince(lead({ ...hit(2 * HOUR, 'onboarding_required', 'onboarding'), onboardingCompleted: true }), 'warm_lead_offer', NOW)
+    ).toBeNull();
+  });
+
   it('treats a ledger row under any ref as sent, for itself and for the limit_hit exclusion', () => {
     const u = lead({ editCount: 5, dailyResetDate: '2026-10-18' });
     const offerSent = select([u], { sent: [{ userId: u.userId, template: 'warm_lead_offer', ref: 'manual' }] });
@@ -511,5 +520,188 @@ describe('warm_lead_offer', () => {
     expect(hitWhen(2 * HOUR)).toBe('earlier today');
     expect(hitWhen(DAY)).toBe('yesterday');
     expect(hitWhen(2 * DAY + 12 * HOUR)).toBe('a couple of days ago');
+  });
+});
+
+describe('plan_step_reminder', () => {
+  const stepHit = (msAgo: number) => ({
+    lastPaywallHit: { feature: 'onboarding', reason: 'onboarding_required', createdAt: ago(msAgo) },
+  });
+  // A sign-up from a week ago who is still on the plan step: too old for
+  // welcome, no project, so no other template applies.
+  const signUp = (overrides: Partial<LifecycleUserRow> = {}) =>
+    user({ createdAt: ago(5 * DAY), onboardingCompleted: false, ...stepHit(26 * HOUR), ...overrides });
+  const input = { appUrl: 'https://app.example.com', toolsUrl: 'https://tools.example.com', unsubscribeUrl: 'https://u' };
+
+  it('goes to a sign-up still on the plan step whose latest visit there is 25h..4d old, dated from the visit', () => {
+    const u = signUp();
+    expect(eligibleSince(u, 'plan_step_reminder', NOW)).toBe(Date.parse(u.lastPaywallHit!.createdAt));
+    expect(eligibleSince(signUp(stepHit(25 * HOUR)), 'plan_step_reminder', NOW)).not.toBeNull();
+    expect(eligibleSince(signUp(stepHit(4 * DAY)), 'plan_step_reminder', NOW)).not.toBeNull();
+  });
+
+  it('waits 25 hours (a checkout opened on the step lives just under a day and has its own email) and gives up after 4 days', () => {
+    expect(eligibleSince(signUp(stepHit(2 * HOUR)), 'plan_step_reminder', NOW)).toBeNull();
+    expect(eligibleSince(signUp(stepHit(24 * HOUR)), 'plan_step_reminder', NOW)).toBeNull();
+    expect(eligibleSince(signUp(stepHit(25 * HOUR - 60_000)), 'plan_step_reminder', NOW)).toBeNull();
+    expect(eligibleSince(signUp(stepHit(4 * DAY + HOUR)), 'plan_step_reminder', NOW)).toBeNull();
+    expect(eligibleSince(signUp({ lastPaywallHit: null }), 'plan_step_reminder', NOW)).toBeNull();
+  });
+
+  it('a daily run cannot miss the window: every visit is inside it on some run', () => {
+    // The cron runs once a day; a visit at any minute of a day must be 25h..4d old at one of the next runs.
+    for (let minutes = 0; minutes < 24 * 60; minutes += 7) {
+      const visit = NOW.getTime() - minutes * 60_000;
+      const runs = [1, 2, 3, 4].map((d) => new Date(NOW.getTime() + d * DAY));
+      const caught = runs.some(
+        (run) =>
+          eligibleSince(
+            signUp({ lastPaywallHit: { feature: 'onboarding', reason: 'onboarding_required', createdAt: new Date(visit).toISOString() } }),
+            'plan_step_reminder',
+            run
+          ) !== null
+      );
+      expect(caught, `visit ${minutes} minutes before a run`).toBe(true);
+    }
+  });
+
+  it('needs the account to be known to be on the plan step', () => {
+    expect(eligibleSince(signUp({ onboardingCompleted: true }), 'plan_step_reminder', NOW)).toBeNull();
+    // No user_usage row: unknown, which is not "still there".
+    expect(eligibleSince(signUp({ onboardingCompleted: null }), 'plan_step_reminder', NOW)).toBeNull();
+    expect(eligibleSince(signUp({ onboardingCompleted: undefined }), 'plan_step_reminder', NOW)).toBeNull();
+  });
+
+  it('needs the latest paywall hit to be the plan step', () => {
+    expect(
+      eligibleSince(
+        signUp({ lastPaywallHit: { feature: 'export', reason: 'pro_feature', createdAt: ago(26 * HOUR) } }),
+        'plan_step_reminder',
+        NOW
+      )
+    ).toBeNull();
+  });
+
+  it('never goes to anyone who has paid, is Pro, has a subscription relationship or is staff', () => {
+    const periodEnd = new Date(NOW.getTime() + 10 * DAY).toISOString();
+    const excluded: Array<[string, Partial<LifecycleUserRow>]> = [
+      ['a Stripe customer (a trial was started)', { stripeCustomerId: 'cus_1' }],
+      ['a stored subscription', { stripeSubscriptionId: 'sub_old', subscriptionStatus: 'canceled' }],
+      ['a one-off purchase', { hasOneOffPurchase: true }],
+      ['a Deadline Pass that has ended', { proUntil: ago(30 * DAY) }],
+      ['a running Deadline Pass', { proUntil: periodEnd }],
+      ['Pro', { isPro: true, subscriptionStatus: 'active', stripeSubscriptionId: 'sub_1', currentPeriodEnd: periodEnd }],
+      ['a trial in progress', { isPro: true, subscriptionStatus: 'trialing', stripeSubscriptionId: 'sub_1', currentPeriodEnd: periodEnd }],
+      ['a flag-only Pro', { isPro: true }],
+      ['past_due', { subscriptionStatus: 'past_due' }],
+      ['paused', { subscriptionStatus: 'paused' }],
+      ['a manual grant', { subscriptionStatus: 'unlimited' }],
+      ['role admin', { role: 'admin' }],
+      ['role unlimited', { role: 'unlimited' }],
+      ['the edit whitelist', { email: unlimitedEditEmails[0] }],
+    ];
+    for (const [label, overrides] of excluded) {
+      expect(eligibleSince(signUp(overrides), 'plan_step_reminder', NOW), label).toBeNull();
+    }
+  });
+
+  it('respects suppressions, the marketing opt-out and a missing email', () => {
+    const suppressed = signUp({ email: 'Quiet@Example.com' });
+    const optedOut = signUp();
+    const noEmail = signUp({ email: null });
+    const selection = select([suppressed, optedOut, noEmail], {
+      suppressedEmails: ['quiet@example.com'],
+      optedOutUserIds: [optedOut.userId],
+    });
+    expect(selection.eligible.plan_step_reminder).toHaveLength(0);
+    expect(selection.toSend).toHaveLength(0);
+  });
+
+  it('goes out once per user ever, whatever ref the ledger row has', () => {
+    const u = signUp();
+    expect(select([u]).toSend).toEqual([expect.objectContaining({ userId: u.userId, template: 'plan_step_reminder' })]);
+    expect(select([u]).toSend[0]).not.toHaveProperty('ref');
+    for (const ref of ['', 'manual']) {
+      const again = select([u], { sent: [{ userId: u.userId, template: 'plan_step_reminder', ref }] });
+      expect(again.eligible.plan_step_reminder).toHaveLength(0);
+      expect(again.toSend).toHaveLength(0);
+    }
+  });
+
+  it.each(['checkout_recovery', 'checkout_recovery_offer'])(
+    'stands aside for the checkout-recovery sequence: not sent to someone who got %s (keyed on a session id)',
+    (template) => {
+      const u = signUp();
+      const selection = select([u], { sent: [{ userId: u.userId, template, ref: 'cs_test_123' }] });
+      expect(selection.eligible.plan_step_reminder).toHaveLength(0);
+      expect(selection.toSend).toHaveLength(0);
+      // Someone else's recovery email changes nothing.
+      expect(select([u], { sent: [{ userId: 'another-user', template, ref: 'cs_test_123' }] }).toSend).toHaveLength(1);
+    }
+  );
+
+  it('is not blocked by the dunning emails or by the other scheduled templates', () => {
+    const u = signUp();
+    for (const template of ['payment_failed', 'welcome', 'limit_hit', 'warm_lead_offer']) {
+      expect(select([u], { sent: [{ userId: u.userId, template, ref: '' }] }).eligible.plan_step_reminder, template).toHaveLength(1);
+    }
+  });
+
+  it('outranks welcome for a newer sign-up, and both cannot go out in one run', () => {
+    const u = signUp({ createdAt: ago(2 * DAY) });
+    const selection = select([u]);
+    expect(selection.eligible.welcome).toHaveLength(1);
+    expect(selection.toSend).toEqual([expect.objectContaining({ userId: u.userId, template: 'plan_step_reminder' })]);
+  });
+
+  it('names the trial the plan step offers, and carries the visit and the trial in the ledger payload', () => {
+    const u = signUp();
+    const [candidate] = select([u], { trialDays: 7 }).toSend;
+    expect(candidate.payload).toEqual({
+      feature: 'onboarding',
+      reason: 'onboarding_required',
+      hit_at: u.lastPaywallHit!.createdAt,
+      trial_days: 7,
+    });
+    const content = candidate.render!(input);
+    expect(content.subject).toBe('Your 7-day free trial of Octree is waiting');
+    // 26 hours ago.
+    expect(content.text).toContain('You were setting up your account yesterday and left at the last step');
+  });
+
+  it('mentions no trial when the plan step offers none', () => {
+    const [candidate] = select([signUp()], { trialDays: 0 }).toSend;
+    expect(candidate.payload).toMatchObject({ trial_days: 0 });
+    const content = candidate.render!(input);
+    expect(content.subject).toBe('Your Octree account is one step from ready');
+    expect(content.text).not.toMatch(/trial/i);
+  });
+
+  it('defaults to this deployment\'s trial setting', () => {
+    expect(select([signUp()]).toSend[0].payload).toMatchObject({ trial_days: 7 });
+    vi.stubEnv('ONBOARDING_TRIAL_ENABLED', 'false');
+    try {
+      expect(select([signUp()]).toSend[0].payload).toMatchObject({ trial_days: 0 });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('is on by default and off with LIFECYCLE_PLAN_STEP_REMINDER_ENABLED=false', () => {
+    expect(enabledTemplates({}).has('plan_step_reminder')).toBe(true);
+    expect(enabledTemplates({ LIFECYCLE_PLAN_STEP_REMINDER_ENABLED: 'true' }).has('plan_step_reminder')).toBe(true);
+    const off = enabledTemplates({ LIFECYCLE_PLAN_STEP_REMINDER_ENABLED: 'false' });
+    expect(off.has('plan_step_reminder')).toBe(false);
+    // The other switches are untouched.
+    expect(off.has('warm_lead_offer')).toBe(true);
+    const selection = select([signUp()], { enabledTemplates: off });
+    expect(selection.eligible.plan_step_reminder).toHaveLength(1);
+    expect(selection.toSend).toHaveLength(0);
+  });
+
+  it('sends the oldest visits first under the cap', () => {
+    const newer = signUp(stepHit(26 * HOUR));
+    const older = signUp(stepHit(3 * DAY));
+    expect(select([newer, older], { cap: 1 }).toSend.map((c) => c.userId)).toEqual([older.userId]);
   });
 });

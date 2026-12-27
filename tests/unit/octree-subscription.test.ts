@@ -5,6 +5,7 @@ vi.mock('@/lib/stripe', () => ({ stripe: {} }));
 import {
   classifySubscription,
   octreeSubscriptionsOf,
+  placeSubscriptions,
   resetOctreeProductIdsForTests,
   type OctreeProductReader,
   type SubscriptionLike,
@@ -75,6 +76,47 @@ describe('classifySubscription (what the subscription itself says)', () => {
     expect(classifySubscription({}, USER)).toBe('unknown');
     expect(classifySubscription({ metadata: null, items: null }, USER)).toBe('unknown');
     expect(classifySubscription({ items: { data: [{ price: null }] } }, USER)).toBe('unknown');
+  });
+});
+
+describe('placeSubscriptions', () => {
+  const own = sub({ id: 'sub_own', metadata: { user_id: USER } });
+  const tagged = sub({ id: 'sub_foreign_tag', metadata: { app: 'another-product' } });
+  const comped = onPrice({ id: 'price_custom', product: 'prod_octree_monthly' }, { id: 'sub_comped' });
+  const renamer = onPrice({ id: 'price_renamer', product: 'prod_renamer' }, { id: 'sub_renamer' });
+
+  it('places each one, in the order given', async () => {
+    const { client } = reader();
+
+    const placed = await placeSubscriptions([renamer, own, tagged, comped], USER, client);
+
+    expect(placed.map((entry) => [entry.subscription.id, entry.as])).toEqual([
+      ['sub_renamer', 'other'],
+      ['sub_own', 'octree'],
+      ['sub_foreign_tag', 'other'],
+      ['sub_comped', 'octree'],
+    ]);
+  });
+
+  it('says `unsure`, and only for the ones that needed the products, when they cannot be read', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { client, list } = reader();
+    list.mockRejectedValue(new Error('stripe is down'));
+
+    const placed = await placeSubscriptions([renamer, own, tagged, comped], USER, client);
+
+    expect(placed.map((entry) => [entry.subscription.id, entry.as])).toEqual([
+      ['sub_renamer', 'unsure'],
+      ['sub_own', 'octree'],
+      ['sub_foreign_tag', 'other'],
+      ['sub_comped', 'unsure'],
+    ]);
+  });
+
+  it('never asks Stripe when every subscription says what it is', async () => {
+    const { client, list } = reader();
+    await placeSubscriptions([own, tagged], USER, client);
+    expect(list).not.toHaveBeenCalled();
   });
 });
 

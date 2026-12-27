@@ -285,14 +285,58 @@ describe('a customer whose only live subscription is to another product on the s
     expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_comped', expect.objectContaining({ cancel_at_period_end: true }));
   });
 
-  it('while Stripe cannot say which products are Octree’s, the subscription can still be cancelled', async () => {
-    mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
-    signedInWith(renamer());
+  describe('while Stripe cannot say which products are Octree’s', () => {
+    beforeEach(() => {
+      mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
+    });
 
-    const res = await cancel(post({ feedback: 'unused' }));
+    it.each(routes)('%s asks to try again and changes nothing: the subscription may be another product’s', async (_name, call) => {
+      signedInWith(renamer());
 
-    expect(res.status).toBe(200);
-    expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_renamer', expect.objectContaining({ cancel_at_period_end: true }));
+      const res = await call();
+
+      expect(res.status).toBe(503);
+      await expect(res.json()).resolves.toEqual({
+        error: 'We could not check your subscription just now. Please try again in a minute.',
+      });
+      expect(mocks.subscriptionsUpdate).not.toHaveBeenCalled();
+      expect(mocks.couponsCreate).not.toHaveBeenCalled();
+    });
+
+    it('a subscription that names the user is still acted on: it needs no lookup', async () => {
+      const own = subscription({ id: 'sub_own', status: 'trialing' });
+      mocks.getUser.mockResolvedValue({ data: { user }, error: null });
+      mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_1', source: 'stored' });
+      mocks.subscriptionsList.mockImplementation(async (params: any) => ({
+        data: [renamer(), own].filter((sub) => sub.status === params.status),
+      }));
+      mocks.subscriptionsUpdate.mockImplementation(async (id: string, params: any) => ({ ...own, id, ...params }));
+
+      const res = await cancel(post({ feedback: 'unused' }));
+
+      expect(res.status).toBe(200);
+      expect(mocks.subscriptionsUpdate).toHaveBeenCalledTimes(1);
+      expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_own', expect.objectContaining({ cancel_at_period_end: true }));
+    });
+
+    it('so is one created by hand on an Octree price, next to the one that cannot be placed', async () => {
+      const comped = subscription({
+        id: 'sub_comped',
+        metadata: {},
+        items: { data: [{ price: { id: 'price_m', lookup_key: 'octree_pro_monthly', unit_amount: 2997, currency: 'usd', recurring: { interval: 'month' } } }] },
+      });
+      mocks.getUser.mockResolvedValue({ data: { user }, error: null });
+      mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_1', source: 'stored' });
+      mocks.subscriptionsList.mockImplementation(async (params: any) => ({
+        data: [renamer(), comped].filter((sub) => sub.status === params.status),
+      }));
+      mocks.subscriptionsUpdate.mockImplementation(async (id: string, params: any) => ({ ...comped, id, ...params }));
+
+      const res = await cancel(post({ feedback: 'unused' }));
+
+      expect(res.status).toBe(200);
+      expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_comped', expect.anything());
+    });
   });
 });
 

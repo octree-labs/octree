@@ -31,8 +31,13 @@ import { PRICE_LOOKUP_KEYS, PRICE_METADATA_KEY } from '@/lib/stripe-prices';
  *
  * Anything else is another product's. When the product step cannot be
  * answered (Stripe error, or no Octree price exists yet), the subscription
- * is kept by default: a paying subscriber must never lose Pro to a lookup
- * that failed.
+ * is `unsure`. Each caller decides what that means:
+ *
+ * - reading who is Pro keeps it: a paying subscriber must never lose Pro to
+ *   a lookup that failed;
+ * - nothing is written about it (the row, the stored customer id), and the
+ *   routes that change a subscription wait: it may be another product's;
+ * - the checkout route leaves it out: counting it would block a sale.
  *
  * The webhook has its own, narrower rule (`isOctreeSubscription`,
  * lib/stripe-webhook.ts): an event carries no signed-in user to compare with.
@@ -141,13 +146,52 @@ export function resetOctreeProductIdsForTests(): void {
   productIdsOnce = null;
 }
 
+/**
+ * Where a subscription was placed: Octree's, another product's, or `unsure`
+ * (only the product step could tell, and it had no answer).
+ */
+export type SubscriptionPlacement = 'octree' | 'other' | 'unsure';
+
+export interface PlacedSubscription<T> {
+  subscription: T;
+  as: SubscriptionPlacement;
+}
+
+/**
+ * Places each of `subscriptions` (all of one Stripe customer) for this user,
+ * in the order given. See the rule above. Never throws.
+ */
+export async function placeSubscriptions<T extends SubscriptionLike>(
+  subscriptions: T[],
+  userId: string | null | undefined,
+  client?: OctreeProductReader
+): Promise<Array<PlacedSubscription<T>>> {
+  const first = subscriptions.map((subscription) => ({
+    subscription,
+    as: classifySubscription(subscription, userId),
+  }));
+  if (!first.some((entry) => entry.as === 'unknown')) {
+    return first as Array<PlacedSubscription<T>>;
+  }
+
+  const products = await octreeProductIds(client ?? (stripe as unknown as OctreeProductReader));
+  return first.map(({ subscription, as }): PlacedSubscription<T> => {
+    if (as !== 'unknown') return { subscription, as };
+    if (!products) return { subscription, as: 'unsure' };
+    const onOctreeProduct = pricesOf(subscription).some((price) => {
+      const id = productIdOf(price);
+      return !!id && products.has(id);
+    });
+    return { subscription, as: onOctreeProduct ? 'octree' : 'other' };
+  });
+}
+
 export interface OctreeSubscriptionOptions {
   /**
-   * What to do with a subscription only the product step could place when
-   * that step cannot be answered. `keep` (default) counts it as Octree's, as
-   * every such subscription was before this rule existed. `drop` leaves it
-   * out, for the checkout route: there, counting a subscription blocks a
-   * sale or withholds an offer.
+   * What to do with an `unsure` subscription. `keep` (default) counts it as
+   * Octree's, as every such subscription was before this rule existed.
+   * `drop` leaves it out, for the checkout route: there, counting a
+   * subscription blocks a sale or withholds an offer.
    */
   whenUnsure?: 'keep' | 'drop';
   client?: OctreeProductReader;
@@ -162,24 +206,8 @@ export async function octreeSubscriptionsOf<T extends SubscriptionLike>(
   userId: string | null | undefined,
   options: OctreeSubscriptionOptions = {}
 ): Promise<T[]> {
-  const placed = subscriptions.map((subscription) => ({
-    subscription,
-    as: classifySubscription(subscription, userId),
-  }));
-  if (!placed.some((entry) => entry.as === 'unknown')) {
-    return placed.filter((entry) => entry.as === 'octree').map((entry) => entry.subscription);
-  }
-
-  const products = await octreeProductIds(options.client ?? (stripe as unknown as OctreeProductReader));
   const keepUnsure = (options.whenUnsure ?? 'keep') === 'keep';
-  return placed
-    .filter((entry) => {
-      if (entry.as !== 'unknown') return entry.as === 'octree';
-      if (!products) return keepUnsure;
-      return pricesOf(entry.subscription).some((price) => {
-        const id = productIdOf(price);
-        return !!id && products.has(id);
-      });
-    })
+  return (await placeSubscriptions(subscriptions, userId, options.client))
+    .filter((entry) => entry.as === 'octree' || (keepUnsure && entry.as === 'unsure'))
     .map((entry) => entry.subscription);
 }

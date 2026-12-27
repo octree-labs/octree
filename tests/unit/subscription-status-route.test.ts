@@ -628,7 +628,93 @@ describe('GET /api/subscription-status: first_purchase_offer', () => {
 
       expect(body.hasSubscription).toBe(true);
       expect(body.subscription.id).toBe('sub_renamer');
+      // Reported, not remembered: the row does not take another product's subscription on trust.
+      expect(mocks.adminRpc).not.toHaveBeenCalled();
       error.mockRestore();
+    });
+
+    it('while Stripe cannot say, a subscription placed for sure comes first and is the one written', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
+      const comped = stripeSubscription({
+        id: 'sub_comped',
+        metadata: {},
+        items: { data: [itemOn({ id: 'price_m', lookup_key: 'octree_pro_monthly' })] },
+      });
+      // Newest first: the one that cannot be placed is listed before it.
+      mocks.subscriptionsList.mockResolvedValue({ data: [renamer(), comped] });
+
+      const body = await (await GET()).json();
+
+      expect(body.subscription.id).toBe('sub_comped');
+      expect(mocks.adminRpc).toHaveBeenCalledWith(
+        'update_user_subscription_status',
+        expect.objectContaining({ p_stripe_subscription_id: 'sub_comped' })
+      );
+      error.mockRestore();
+    });
+
+    describe('when the row already remembers that subscription (written before the rule existed)', () => {
+      beforeEach(() => {
+        mocks.adminRpc.mockResolvedValue({ error: null });
+        mocks.userSingle.mockResolvedValue({
+          data: usageRow({ stripe_customer_id: 'cus_shared', stripe_subscription_id: 'sub_renamer' }),
+          error: null,
+        });
+        mocks.subscriptionsList.mockResolvedValue({ data: [renamer()] });
+        mocks.subscriptionsRetrieve.mockResolvedValue(renamer());
+      });
+
+      it('gives no Pro from it and rewrites the row to the free tier', async () => {
+        const body = await (await GET()).json();
+
+        expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_renamer');
+        expect(body.hasSubscription).toBe(false);
+        expect(body.usage.isPro).toBe(false);
+        // Answered like a subscription Stripe does not have; the client reaches the same answer.
+        expect(body.usage.stripeStatus).toBe('missing');
+        expect(entitlementFromStatusResponse(body).isPro).toBe(false);
+        expect(mocks.adminRpc).toHaveBeenCalledTimes(1);
+        expect(mocks.adminRpc).toHaveBeenCalledWith(
+          'update_user_subscription_status',
+          expect.objectContaining({ p_user_id: 'user-1', p_subscription_status: 'canceled' })
+        );
+        expect(mocks.captureServerEventAfterResponse).toHaveBeenCalledWith(
+          'user-1',
+          'pro_entitlement_revoked',
+          { reason: 'missing', previous_status: 'active' }
+        );
+      });
+
+      it('does the same for one tagged for another app, without asking Stripe about products', async () => {
+        const tagged = renamer({ metadata: { app: 'another-product', user_id: 'user-1' } });
+        mocks.subscriptionsList.mockResolvedValue({ data: [tagged] });
+        mocks.subscriptionsRetrieve.mockResolvedValue(tagged);
+
+        const body = await (await GET()).json();
+
+        expect(body.usage.isPro).toBe(false);
+        expect(mocks.adminRpc).toHaveBeenCalledWith(
+          'update_user_subscription_status',
+          expect.objectContaining({ p_subscription_status: 'canceled' })
+        );
+        expect(mocks.pricesList).not.toHaveBeenCalled();
+      });
+
+      it('keeps Pro and writes nothing while Stripe cannot say which products are Octree’s', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
+        // No customer resolves, so only the stored subscription is looked at.
+        mocks.resolveStripeCustomer.mockResolvedValue(null);
+
+        const body = await (await GET()).json();
+
+        expect(body.usage.isPro).toBe(true);
+        expect(body.usage.stripeStatus).toBe('active');
+        expect(mocks.adminRpc).not.toHaveBeenCalled();
+        expect(mocks.captureServerEventAfterResponse).not.toHaveBeenCalled();
+        error.mockRestore();
+      });
     });
   });
 

@@ -267,17 +267,51 @@ describe('resolveStripeCustomer', () => {
         expect(update).toHaveBeenCalledWith({ stripe_customer_id: 'cus_comped' });
       });
 
-      it('counts as before while Stripe cannot say which products are Octree’s', async () => {
-        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-        const { client, update } = makeSupabase(null);
-        pricesList.mockRejectedValue(new Error('stripe is down'));
-        customersList.mockResolvedValue({ data: [{ id: 'cus_shared' }] } as any);
-        subscriptionsList.mockResolvedValue({ data: [otherProductSub()] } as any);
+      describe('while Stripe cannot say which products are Octree’s', () => {
+        beforeEach(() => {
+          vi.spyOn(console, 'error').mockImplementation(() => {});
+          pricesList.mockRejectedValue(new Error('stripe is down'));
+        });
 
-        await resolveStripeCustomer(client, user);
+        it('the customer is returned but not remembered: its subscription may be another product’s', async () => {
+          const { client, update } = makeSupabase(null);
+          customersList.mockResolvedValue({ data: [{ id: 'cus_shared' }] } as any);
+          subscriptionsList.mockResolvedValue({ data: [otherProductSub()] } as any);
 
-        expect(update).toHaveBeenCalledWith({ stripe_customer_id: 'cus_shared' });
-        error.mockRestore();
+          const result = await resolveStripeCustomer(client, user);
+
+          expect(result).toEqual({ customerId: 'cus_shared', source: 'email' });
+          expect(update).not.toHaveBeenCalled();
+        });
+
+        it('it is still preferred over a newer customer with no live subscription', async () => {
+          const { client, update } = makeSupabase(null);
+          customersList.mockResolvedValue({ data: [{ id: 'cus_new_nosub' }, { id: 'cus_unsure' }] } as any);
+          subscriptionsList.mockImplementation((async (params: any) => ({
+            data: params.customer === 'cus_unsure' ? [otherProductSub()] : [],
+          })) as any);
+
+          const result = await resolveStripeCustomer(client, user);
+
+          expect(result).toEqual({ customerId: 'cus_unsure', source: 'email' });
+          expect(update).not.toHaveBeenCalled();
+        });
+
+        it('a customer whose Octree subscription is placed for sure wins, and is the one remembered', async () => {
+          const { client, update } = makeSupabase(null);
+          customersList.mockResolvedValue({ data: [{ id: 'cus_unsure' }, { id: 'cus_octree' }] } as any);
+          subscriptionsList.mockImplementation((async (params: any) => ({
+            data:
+              params.customer === 'cus_unsure'
+                ? [otherProductSub()]
+                : [{ id: 'sub_octree', status: 'active', metadata: { user_id: 'user-1' } }],
+          })) as any);
+
+          const result = await resolveStripeCustomer(client, user);
+
+          expect(result).toEqual({ customerId: 'cus_octree', source: 'email' });
+          expect(update).toHaveBeenCalledWith({ stripe_customer_id: 'cus_octree' });
+        });
       });
 
       it('a canceled one asks Stripe nothing about products', async () => {

@@ -1,6 +1,7 @@
 import type Stripe from 'stripe';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
+import { placeSubscriptions } from '@/lib/octree-subscription';
 import { stripe } from '@/lib/stripe';
 import { createAdminClient } from '@/lib/supabase/admin';
 
@@ -16,13 +17,28 @@ export interface ResolvedStripeCustomer {
   source: 'stored' | 'email';
 }
 
-async function hasLiveSubscription(customerId: string): Promise<boolean> {
+/**
+ * Whether the customer has a live Octree subscription of this user's. The
+ * Stripe account is shared with another product, so a live subscription to
+ * that product does not count (lib/octree-subscription.ts): its customer
+ * must not be preferred over the one that holds the user's Octree plan, nor
+ * be written to `user_usage` as if the user had bought from Octree.
+ *
+ * `unsure`: a live subscription that could not be placed (Stripe could not
+ * say which products are Octree's). Such a customer is still preferred over
+ * one with no live subscription, but is never written to the row.
+ */
+async function liveOctreeSubscription(customerId: string, userId: string): Promise<'yes' | 'unsure' | 'no'> {
   const subs = await stripe.subscriptions.list({
     customer: customerId,
     status: 'all',
     limit: 10,
   });
-  return subs.data.some((s) => LIVE_STATUSES.has(s.status));
+  const live = subs.data.filter((s) => LIVE_STATUSES.has(s.status));
+  if (live.length === 0) return 'no';
+  const placed = await placeSubscriptions(live, userId);
+  if (placed.some((entry) => entry.as === 'octree')) return 'yes';
+  return placed.some((entry) => entry.as === 'unsure') ? 'unsure' : 'no';
 }
 
 /**
@@ -49,9 +65,9 @@ async function storedCustomerExists(customerId: string): Promise<boolean> {
  *    subscription), as long as that customer still exists in Stripe.
  * 2. Otherwise search by email. Checkout creates a new customer object per
  *    session, so one email can map to several customers; pick the newest one
- *    that has an active/trialing/past_due subscription, then the newest one
- *    overall. When the pick has a live subscription, persist it to
- *    `user_usage` so the next call is direct.
+ *    that has an active/trialing/past_due Octree subscription, then the
+ *    newest one overall. When the pick has a live Octree subscription,
+ *    persist it to `user_usage` so the next call is direct.
  *
  * `supabase` is the caller's user-session client and is only read from. The
  * persist step goes through the service-role client: `stripe_customer_id` is
@@ -90,20 +106,24 @@ export async function resolveStripeCustomer(
 
   if (candidates.length === 1) {
     picked = candidates[0];
-    pickedIsLive = await hasLiveSubscription(picked.id);
+    pickedIsLive = (await liveOctreeSubscription(picked.id, user.id)) === 'yes';
   } else {
+    let unsure: Stripe.Customer | null = null;
     for (const candidate of candidates) {
-      if (await hasLiveSubscription(candidate.id)) {
+      const live = await liveOctreeSubscription(candidate.id, user.id);
+      if (live === 'yes') {
         picked = candidate;
         pickedIsLive = true;
         break;
       }
+      if (live === 'unsure') unsure ??= candidate;
     }
-    if (!picked) picked = candidates[0];
+    if (!picked) picked = unsure ?? candidates[0];
   }
 
-  // Only a customer that owns a live subscription is worth remembering: a
-  // stale or wrong id must never replace one the webhook will write.
+  // Only a customer that owns a live Octree subscription, placed for sure,
+  // is worth remembering: a stale or wrong id must never replace one the
+  // webhook will write.
   if (pickedIsLive && picked.id !== storedId) {
     const { error } = await createAdminClient()
       .from('user_usage')

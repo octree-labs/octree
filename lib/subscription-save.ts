@@ -3,6 +3,7 @@ import type Stripe from 'stripe';
 
 import { createClient } from '@/lib/supabase/server';
 import { stripe } from '@/lib/stripe';
+import { placeSubscriptions } from '@/lib/octree-subscription';
 import { resolveStripeCustomer } from '@/lib/stripe-customer';
 import {
   SAVE_COUPON_ID,
@@ -38,29 +39,43 @@ function fail(status: number, error: string): OwnedSubscriptionResult {
   return { ok: false, response: NextResponse.json({ error }, { status }) };
 }
 
+/** Answered when the live subscription could not be told from another product's (see `findLiveSubscription`). */
+export const SUBSCRIPTION_CHECK_UNAVAILABLE_MESSAGE =
+  'We could not check your subscription just now. Please try again in a minute.';
+
 /**
- * The customer's active subscription, else their trialing one, else null.
+ * The user's active Octree subscription on this customer, else their
+ * trialing one, else null.
  *
- * With `userId`, a subscription that names the user (`isSubscriptionOfUser`)
- * comes first, active before trialing. The customer is found by email on a
- * Stripe account shared with another product, so it can carry that product's
- * `active` subscription next to the user's own Octree trial (`trialing`);
- * "Cancel trial" has to act on the trial, not on the other one. With no
- * subscription of the user's own the pick is what it was.
+ * The customer is found by email on a Stripe account shared with another
+ * product, so it can carry a subscription that is not the user's Octree
+ * plan. Only a subscription placed as Octree's for sure is a candidate
+ * (lib/octree-subscription.ts): these routes cancel, pause and discount, and
+ * must never do that to another product's subscription. Among them, one
+ * that names the user (`isSubscriptionOfUser`) comes first, active before
+ * trialing: "Cancel trial" has to act on the user's own trial. Otherwise the
+ * newest active one, then the newest trialing one.
+ *
+ * `unsure` is true when nothing was found but a live subscription could not
+ * be placed (Stripe could not say which products are Octree's): the caller
+ * asks the user to try again instead of saying they have no subscription.
  */
 export async function findLiveSubscription(
   customerId: string,
-  userId?: string | null
-): Promise<Stripe.Subscription | null> {
+  userId: string
+): Promise<{ subscription: Stripe.Subscription | null; unsure: boolean }> {
   let fallback: Stripe.Subscription | null = null;
+  let unsure = false;
   for (const status of ['active', 'trialing'] as const) {
-    const subs = await stripe.subscriptions.list({ customer: customerId, status, limit: userId ? 10 : 1 });
-    const own = subs.data.find((sub) => isSubscriptionOfUser(sub, userId));
-    if (own) return own;
-    fallback ??= subs.data[0] ?? null;
-    if (!userId && fallback) return fallback;
+    const subs = await stripe.subscriptions.list({ customer: customerId, status, limit: 10 });
+    const placed = await placeSubscriptions(subs.data, userId);
+    const octree = placed.filter((entry) => entry.as === 'octree').map((entry) => entry.subscription);
+    const own = octree.find((sub) => isSubscriptionOfUser(sub, userId));
+    if (own) return { subscription: own, unsure: false };
+    fallback ??= octree[0] ?? null;
+    unsure ||= placed.some((entry) => entry.as === 'unsure');
   }
-  return fallback;
+  return { subscription: fallback, unsure: !fallback && unsure };
 }
 
 export async function requireOwnedSubscription(): Promise<OwnedSubscriptionResult> {
@@ -75,8 +90,12 @@ export async function requireOwnedSubscription(): Promise<OwnedSubscriptionResul
   const customer = await resolveStripeCustomer(supabase, user);
   if (!customer) return fail(404, 'No customer found for this user');
 
-  const subscription = await findLiveSubscription(customer.customerId, user.id);
-  if (!subscription) return fail(404, 'No active subscription found');
+  const { subscription, unsure } = await findLiveSubscription(customer.customerId, user.id);
+  if (!subscription) {
+    return unsure
+      ? fail(503, SUBSCRIPTION_CHECK_UNAVAILABLE_MESSAGE)
+      : fail(404, 'No active subscription found');
+  }
 
   if (subscription.customer !== customer.customerId) {
     // Cannot happen for a list-by-customer result; kept as a hard guard.

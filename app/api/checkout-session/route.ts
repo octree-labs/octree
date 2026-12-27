@@ -16,7 +16,7 @@ import {
 import { ensureOfferCoupon, retireLegacyPromotionCodesOnce } from '@/lib/checkout-offers-stripe';
 import { NO_INTRO_OFFERS, resolveIntroOffers } from '@/lib/first-purchase-offer-server';
 import { hasUnlimitedEdits } from '@/lib/paywall';
-import { isOctreeSubscription } from '@/lib/stripe-webhook';
+import { octreeSubscriptionsOf } from '@/lib/octree-subscription';
 import { TRIAL_UNAVAILABLE_MESSAGE, isTrialPlan, type TrialRow } from '@/lib/trial';
 import { countryFromHeaders, priceTierForCountry } from '@/lib/regional-pricing';
 import { EXPORT_ALREADY_UNLOCKED_MESSAGE, readExportUnlocked } from '@/lib/export-unlock';
@@ -195,7 +195,7 @@ export async function POST(request: Request) {
     // subscription on the user's Stripe customer (the promotion code this
     // replaces was restricted to first-time transactions by Stripe itself).
     const stripeHistory =
-      intro.firstPurchase && customer ? await octreeSubscriptionHistory(customer.customerId) : 'none';
+      intro.firstPurchase && customer ? await octreeSubscriptionHistory(customer.customerId, user.id) : 'none';
     // The plan step's guard above reads our row, and Stripe can know of the
     // subscription first (its webhook still on its way). Answering "no trial
     // for this account" here would drop the page to pay-today prices, and
@@ -329,10 +329,13 @@ const IN_FLIGHT_SUBSCRIPTION_STATUSES = new Set(['active', 'trialing', 'incomple
  * `none`: the tables already said first-time, and a Stripe hiccup must not
  * cost the user their checkout.
  */
-async function octreeSubscriptionHistory(customerId: string): Promise<'none' | 'past' | 'live'> {
+async function octreeSubscriptionHistory(customerId: string, userId: string): Promise<'none' | 'past' | 'live'> {
   try {
     const subscriptions = await stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 });
-    const octree = subscriptions.data.filter((subscription) => isOctreeSubscription(subscription));
+    // The same rule as the routes that decide who is Pro. A subscription
+    // that rule cannot place is left out here: counting it would refuse the
+    // offer, or the checkout itself, to a first-time buyer.
+    const octree = await octreeSubscriptionsOf(subscriptions.data, userId, { whenUnsure: 'drop' });
     if (octree.length === 0) return 'none';
     return octree.some((subscription) => IN_FLIGHT_SUBSCRIPTION_STATUSES.has(subscription.status)) ? 'live' : 'past';
   } catch (error) {

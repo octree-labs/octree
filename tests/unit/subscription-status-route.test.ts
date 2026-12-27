@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => {
   }));
   const subscriptionsList = vi.fn();
   const subscriptionsRetrieve = vi.fn();
+  const pricesList = vi.fn();
+  const pricesRetrieve = vi.fn();
   const resolveStripeCustomer = vi.fn();
   const captureServerEventAfterResponse = vi.fn();
   return {
@@ -32,6 +34,8 @@ const mocks = vi.hoisted(() => {
     adminFrom,
     subscriptionsList,
     subscriptionsRetrieve,
+    pricesList,
+    pricesRetrieve,
     resolveStripeCustomer,
     captureServerEventAfterResponse,
   };
@@ -51,7 +55,10 @@ vi.mock('@/lib/supabase/admin', () => ({
 }));
 
 vi.mock('@/lib/stripe', () => ({
-  stripe: { subscriptions: { list: mocks.subscriptionsList, retrieve: mocks.subscriptionsRetrieve } },
+  stripe: {
+    subscriptions: { list: mocks.subscriptionsList, retrieve: mocks.subscriptionsRetrieve },
+    prices: { list: mocks.pricesList, retrieve: mocks.pricesRetrieve },
+  },
 }));
 
 vi.mock('@/lib/stripe-customer', () => ({
@@ -59,6 +66,7 @@ vi.mock('@/lib/stripe-customer', () => ({
 }));
 
 import { GET } from '@/app/api/subscription-status/route';
+import { resetOctreeProductIdsForTests } from '@/lib/octree-subscription';
 import { entitlementFromStatusResponse } from '@/lib/subscription/entitlement';
 import { unlimitedEditEmails } from '@/lib/paywall';
 
@@ -74,10 +82,27 @@ function stripeSubscription(overrides: Record<string, unknown> = {}) {
     current_period_start: periodStart,
     current_period_end: periodEnd,
     items: { data: [] },
-    metadata: {},
+    // Every subscription the checkout route starts names its user.
+    metadata: { user_id: 'user-1' },
     ...overrides,
   };
 }
+
+/** A subscription item on `price`, with the fields the route reports. */
+function itemOn(price: Record<string, unknown>) {
+  return {
+    id: 'si_1',
+    price: { unit_amount: 1000, currency: 'usd', recurring: { interval: 'month', interval_count: 1 }, lookup_key: null, ...price },
+  };
+}
+
+// The products Octree's plans are sold on, for a subscription only its
+// product can place (lib/octree-subscription.ts).
+beforeEach(() => {
+  resetOctreeProductIdsForTests();
+  mocks.pricesList.mockResolvedValue({ data: [{ product: 'prod_octree_monthly' }] });
+  mocks.pricesRetrieve.mockRejectedValue(Object.assign(new Error('No such price'), { code: 'resource_missing' }));
+});
 
 function usageRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -220,14 +245,17 @@ describe('GET /api/subscription-status: when the subscription RPC runs', () => {
     });
 
     it('is unchanged when no live subscription names the user', async () => {
+      // One created by hand on the monthly price (no metadata), next to a delinquent one of the user's own.
+      const comped = stripeSubscription({ metadata: {}, items: { data: [itemOn({ id: 'price_monthly', lookup_key: 'octree_pro_monthly' })] } });
       mocks.subscriptionsList.mockResolvedValue({
-        data: [stripeSubscription({ id: 'sub_past', status: 'past_due', metadata: { user_id: 'user-1' } }), stripeSubscription()],
+        data: [stripeSubscription({ id: 'sub_past', status: 'past_due', metadata: { user_id: 'user-1' } }), comped],
       });
 
       const body = await (await GET()).json();
 
-      // The untagged active one, as before: a delinquent own subscription does not outrank it.
+      // The active one, as before: a delinquent own subscription does not outrank it.
       expect(body.subscription.id).toBe('sub_1');
+      expect(mocks.pricesList).not.toHaveBeenCalled();
     });
   });
 });
@@ -523,6 +551,187 @@ describe('GET /api/subscription-status: first_purchase_offer', () => {
         return chain;
       },
     })) as any);
+  });
+
+  describe('a customer whose only subscription is to another product on the shared Stripe account', () => {
+    // Untagged, with that product's own user id, on that product's price.
+    const renamer = (overrides: Record<string, unknown> = {}) =>
+      stripeSubscription({
+        id: 'sub_renamer',
+        metadata: { user_id: 'renamer-user-7' },
+        items: { data: [itemOn({ id: 'price_renamer', product: 'prod_renamer' })] },
+        ...overrides,
+      });
+
+    beforeEach(() => mocks.resolveStripeCustomer.mockResolvedValue({ customerId: 'cus_shared' }));
+
+    it('is not Octree Pro: no subscription reported, nothing written to the row, still a first-time buyer', async () => {
+      mocks.subscriptionsList.mockResolvedValue({ data: [renamer()] });
+
+      const body = await (await GET()).json();
+
+      expect(body.hasSubscription).toBe(false);
+      expect(body.subscription).toBeNull();
+      expect(body.usage.isPro).toBe(false);
+      expect(body.first_purchase_offer).toBe('welcome30');
+      expect(mocks.adminRpc).not.toHaveBeenCalled();
+      expect(mocks.pricesList).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['trialing', 'past_due', 'unpaid'])('nor is it reported while %s', async (status) => {
+      mocks.subscriptionsList.mockResolvedValue({ data: [renamer({ status })] });
+      const body = await (await GET()).json();
+      expect(body.hasSubscription).toBe(false);
+      expect(mocks.adminRpc).not.toHaveBeenCalled();
+    });
+
+    it('one tagged for another app is left out without asking Stripe about products', async () => {
+      mocks.subscriptionsList.mockResolvedValue({
+        data: [renamer({ metadata: { app: 'another-product', user_id: 'user-1' } })],
+      });
+
+      const body = await (await GET()).json();
+
+      expect(body.hasSubscription).toBe(false);
+      expect(mocks.pricesList).not.toHaveBeenCalled();
+    });
+
+    it('a cancelled subscription that cannot be placed costs no product lookup (a former subscriber’s page loads)', async () => {
+      const longGone = stripeSubscription({
+        id: 'sub_2025',
+        status: 'canceled',
+        metadata: {},
+        items: { data: [itemOn({ id: 'price_2025', product: 'prod_2025' })] },
+      });
+      mocks.subscriptionsList.mockResolvedValue({ data: [longGone, renamer({ status: 'incomplete_expired' })] });
+
+      const body = await (await GET()).json();
+
+      expect(body.hasSubscription).toBe(false);
+      expect(mocks.pricesList).not.toHaveBeenCalled();
+      expect(mocks.pricesRetrieve).not.toHaveBeenCalled();
+    });
+
+    it('one created by hand with no metadata for the other product is left out too', async () => {
+      mocks.subscriptionsList.mockResolvedValue({ data: [renamer({ metadata: {} })] });
+      expect((await (await GET()).json()).hasSubscription).toBe(false);
+    });
+
+    it('a subscription created by hand on an Octree product still makes the user Pro', async () => {
+      const comped = stripeSubscription({
+        id: 'sub_comped',
+        metadata: {},
+        items: { data: [itemOn({ id: 'price_custom', product: 'prod_octree_monthly' })] },
+      });
+      mocks.subscriptionsList.mockResolvedValue({ data: [renamer(), comped] });
+
+      const body = await (await GET()).json();
+
+      expect(body.hasSubscription).toBe(true);
+      expect(body.subscription.id).toBe('sub_comped');
+      expect(mocks.adminRpc).toHaveBeenCalledWith(
+        'update_user_subscription_status',
+        expect.objectContaining({ p_stripe_subscription_id: 'sub_comped', p_stripe_customer_id: 'cus_shared' })
+      );
+    });
+
+    it('while Stripe cannot say which products are Octree’s, the subscription is kept: nobody loses Pro to a failed lookup', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
+      mocks.subscriptionsList.mockResolvedValue({ data: [renamer()] });
+
+      const body = await (await GET()).json();
+
+      expect(body.hasSubscription).toBe(true);
+      expect(body.subscription.id).toBe('sub_renamer');
+      // Reported, not remembered: the row does not take another product's subscription on trust.
+      expect(mocks.adminRpc).not.toHaveBeenCalled();
+      error.mockRestore();
+    });
+
+    it('while Stripe cannot say, a subscription placed for sure comes first and is the one written', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
+      const comped = stripeSubscription({
+        id: 'sub_comped',
+        metadata: {},
+        items: { data: [itemOn({ id: 'price_m', lookup_key: 'octree_pro_monthly' })] },
+      });
+      // Newest first: the one that cannot be placed is listed before it.
+      mocks.subscriptionsList.mockResolvedValue({ data: [renamer(), comped] });
+
+      const body = await (await GET()).json();
+
+      expect(body.subscription.id).toBe('sub_comped');
+      expect(mocks.adminRpc).toHaveBeenCalledWith(
+        'update_user_subscription_status',
+        expect.objectContaining({ p_stripe_subscription_id: 'sub_comped' })
+      );
+      error.mockRestore();
+    });
+
+    describe('when the row already remembers that subscription (written before the rule existed)', () => {
+      beforeEach(() => {
+        mocks.adminRpc.mockResolvedValue({ error: null });
+        mocks.userSingle.mockResolvedValue({
+          data: usageRow({ stripe_customer_id: 'cus_shared', stripe_subscription_id: 'sub_renamer' }),
+          error: null,
+        });
+        mocks.subscriptionsList.mockResolvedValue({ data: [renamer()] });
+        mocks.subscriptionsRetrieve.mockResolvedValue(renamer());
+      });
+
+      it('gives no Pro from it and rewrites the row to the free tier', async () => {
+        const body = await (await GET()).json();
+
+        expect(mocks.subscriptionsRetrieve).toHaveBeenCalledWith('sub_renamer');
+        expect(body.hasSubscription).toBe(false);
+        expect(body.usage.isPro).toBe(false);
+        // Answered like a subscription Stripe does not have; the client reaches the same answer.
+        expect(body.usage.stripeStatus).toBe('missing');
+        expect(entitlementFromStatusResponse(body).isPro).toBe(false);
+        expect(mocks.adminRpc).toHaveBeenCalledTimes(1);
+        expect(mocks.adminRpc).toHaveBeenCalledWith(
+          'update_user_subscription_status',
+          expect.objectContaining({ p_user_id: 'user-1', p_subscription_status: 'canceled' })
+        );
+        expect(mocks.captureServerEventAfterResponse).toHaveBeenCalledWith(
+          'user-1',
+          'pro_entitlement_revoked',
+          { reason: 'missing', previous_status: 'active' }
+        );
+      });
+
+      it('does the same for one tagged for another app, without asking Stripe about products', async () => {
+        const tagged = renamer({ metadata: { app: 'another-product', user_id: 'user-1' } });
+        mocks.subscriptionsList.mockResolvedValue({ data: [tagged] });
+        mocks.subscriptionsRetrieve.mockResolvedValue(tagged);
+
+        const body = await (await GET()).json();
+
+        expect(body.usage.isPro).toBe(false);
+        expect(mocks.adminRpc).toHaveBeenCalledWith(
+          'update_user_subscription_status',
+          expect.objectContaining({ p_subscription_status: 'canceled' })
+        );
+        expect(mocks.pricesList).not.toHaveBeenCalled();
+      });
+
+      it('keeps Pro and writes nothing while Stripe cannot say which products are Octree’s', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
+        // No customer resolves, so only the stored subscription is looked at.
+        mocks.resolveStripeCustomer.mockResolvedValue(null);
+
+        const body = await (await GET()).json();
+
+        expect(body.usage.isPro).toBe(true);
+        expect(body.usage.stripeStatus).toBe('active');
+        expect(mocks.adminRpc).not.toHaveBeenCalled();
+        expect(mocks.captureServerEventAfterResponse).not.toHaveBeenCalled();
+        error.mockRestore();
+      });
+    });
   });
 
   it('is welcome30 for a free user who never bought anything', async () => {

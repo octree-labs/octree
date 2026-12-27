@@ -18,6 +18,8 @@ const mocks = vi.hoisted(() => ({
   retireLegacyPromotionCodesOnce: vi.fn(),
   // The Stripe customer's subscriptions, read to decide "first-time buyer".
   subscriptionsList: vi.fn(),
+  pricesList: vi.fn(),
+  pricesRetrieve: vi.fn(),
   // The purchase ledgers (service role): from(table).select().eq().limit().
   adminFrom: vi.fn(),
   ledgerLimit: vi.fn(),
@@ -60,6 +62,7 @@ vi.mock('@/lib/stripe', () => ({
   stripe: {
     checkout: { sessions: { create: mocks.sessionsCreate } },
     subscriptions: { list: mocks.subscriptionsList },
+    prices: { list: mocks.pricesList, retrieve: mocks.pricesRetrieve },
   },
 }));
 
@@ -79,6 +82,7 @@ vi.mock('@/lib/posthog-server', () => ({
 
 import { POST } from '@/app/api/checkout-session/route';
 import { trialCheckoutMessage } from '@/lib/checkout-plans';
+import { resetOctreeProductIdsForTests } from '@/lib/octree-subscription';
 import { TRIAL_UNAVAILABLE_MESSAGE } from '@/lib/trial';
 
 const user = { id: 'user-1', email: 'payer@example.com' };
@@ -119,6 +123,11 @@ beforeEach(() => {
   );
   mocks.retireLegacyPromotionCodesOnce.mockResolvedValue(undefined);
   mocks.subscriptionsList.mockResolvedValue({ data: [] });
+  // The products Octree's plans are sold on, for a subscription only its
+  // product can place (lib/octree-subscription.ts).
+  resetOctreeProductIdsForTests();
+  mocks.pricesList.mockResolvedValue({ data: [{ product: 'prod_octree_monthly' }] });
+  mocks.pricesRetrieve.mockRejectedValue(Object.assign(new Error('No such price'), { code: 'resource_missing' }));
   mocks.adminFrom.mockImplementation(() => ({ select: () => ({ eq: () => ({ limit: mocks.ledgerLimit }) }) }));
   mocks.ledgerLimit.mockResolvedValue({ data: [], error: null });
 });
@@ -1062,6 +1071,60 @@ describe('POST /api/checkout-session free trial', () => {
       const params = mocks.sessionsCreate.mock.calls[0][0];
       expect(params.subscription_data.trial_period_days).toBe(7);
       expect(params.customer).toBe('cus_1');
+    });
+
+    describe('a subscription only its product can place (untagged, not naming this user, on no price we know)', () => {
+      // The other product's: its own user id, its own price and product.
+      const renamer = (status = 'active') => ({
+        id: 'sub_renamer',
+        status,
+        metadata: { user_id: 'renamer-user-7' },
+        items: { data: [{ price: { id: 'price_renamer', lookup_key: null, product: 'prod_renamer' } }] },
+      });
+
+      it.each(['active', 'trialing', 'canceled'])(
+        'gives the trial to a subscriber of the other product (%s): a first-time buyer here, not "already subscribed"',
+        async (status) => {
+          mocks.subscriptionsList.mockResolvedValue({ data: [renamer(status)] });
+
+          const response = await POST(post(trialBody('monthly')));
+
+          expect(response.status).toBe(200);
+          expect(mocks.sessionsCreate.mock.calls[0][0].subscription_data.trial_period_days).toBe(7);
+          expect(mocks.pricesList).toHaveBeenCalledTimes(1);
+        }
+      );
+
+      it('refuses when it is on an Octree product: a subscription created by hand is a purchase', async () => {
+        mocks.subscriptionsList.mockResolvedValue({
+          data: [{ id: 'sub_comped', status: 'canceled', metadata: {}, items: { data: [{ price: { id: 'price_custom', product: 'prod_octree_monthly' } }] } }],
+        });
+        await expectRefused(trialBody('monthly'));
+      });
+
+      it('answers "already subscribed" when one created by hand on an Octree price is live', async () => {
+        mocks.subscriptionsList.mockResolvedValue({
+          data: [{ id: 'sub_comped', status: 'active', metadata: {}, items: { data: [{ price: { id: 'price_m', lookup_key: 'octree_pro_monthly' } }] } }],
+        });
+
+        const response = await POST(post(trialBody('monthly')));
+
+        expect(response.status).toBe(409);
+        expect((await response.json()).error).toMatch(/already have an Octree Pro subscription/);
+        expect(mocks.sessionsCreate).not.toHaveBeenCalled();
+      });
+
+      it('does not hold up the checkout while Stripe cannot say which products are Octree’s', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
+        mocks.subscriptionsList.mockResolvedValue({ data: [renamer()] });
+
+        const response = await POST(post(trialBody('monthly')));
+
+        expect(response.status).toBe(200);
+        expect(mocks.sessionsCreate.mock.calls[0][0].subscription_data.trial_period_days).toBe(7);
+        error.mockRestore();
+      });
     });
   });
 

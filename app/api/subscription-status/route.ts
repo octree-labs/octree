@@ -18,6 +18,7 @@ import {
   type RevokingStripeStatus,
   type StripeStatusReport,
 } from '@/lib/subscription/entitlement';
+import { octreeSubscriptionsOf, placeSubscriptions } from '@/lib/octree-subscription';
 import { resolveStripeCustomer } from '@/lib/stripe-customer';
 import { resolveFirstPurchaseOffer } from '@/lib/first-purchase-offer-server';
 import {
@@ -180,6 +181,13 @@ async function findStripeCustomerId(
  * must not be shown in place of the user's own Octree trial (`trialing`),
  * which the billing card and "Cancel trial" are about. With no live
  * subscription of the user's own the order is unchanged.
+ *
+ * Only the customer's Octree subscriptions are candidates at all
+ * (lib/octree-subscription.ts): a subscription to another product on the
+ * same customer never makes the user Octree Pro. One that cannot be placed
+ * while Stripe cannot say which products are Octree's is still a candidate
+ * (nobody loses Pro to a failed lookup), after the ones placed for sure, and
+ * `sure` tells the caller not to write it to the row.
  */
 const STATUS_LOOKUP_ORDER = ['active', 'trialing', 'past_due', 'unpaid'] as const;
 const LIVE_STATUS_ORDER = ['active', 'trialing'] as const;
@@ -203,13 +211,21 @@ function pickSubscription<T extends Pick<Stripe.Subscription, 'status'> & { meta
 async function findActiveSubscription(
   customerId: string,
   userId: string
-): Promise<Stripe.Subscription | null> {
+): Promise<{ subscription: Stripe.Subscription; sure: boolean } | null> {
   const subs = await stripe.subscriptions.list({
     customer: customerId,
     status: 'all',
     limit: 20,
   });
-  return pickSubscription(subs.data, userId);
+  // Only a subscription in a status that can be picked is placed: a former
+  // subscriber's cancelled ones must not cost this route, which runs on
+  // every page load, a product lookup.
+  const pickable = subs.data.filter((sub) => (STATUS_LOOKUP_ORDER as readonly string[]).includes(sub.status));
+  const placed = await placeSubscriptions(pickable, userId);
+  const sure = placed.filter((entry) => entry.as === 'octree').map((entry) => entry.subscription);
+  const unsure = placed.filter((entry) => entry.as === 'unsure').map((entry) => entry.subscription);
+  const subscription = pickSubscription([...sure, ...unsure], userId);
+  return subscription ? { subscription, sure: sure.includes(subscription) } : null;
 }
 
 function buildUsageResponse(
@@ -364,12 +380,24 @@ async function updateSubscriptionInDB(
  * for the customer. `missing` is a 404 (the subscription, or the whole
  * customer, was deleted). Any other Stripe failure reports `null` (not
  * consulted): the row rule then decides, and nothing is rewritten.
+ *
+ * The row can remember a subscription to another product on the shared
+ * Stripe account: this route wrote whichever live subscription the customer
+ * had until `octreeSubscriptionsOf` existed, and still reports one it cannot
+ * place while the products cannot be read. Such a subscription never was the
+ * user's Octree plan, so it is answered like one Stripe does not have
+ * (`missing`): no Pro from it, and the row is rewritten to the free tier.
+ * One the rule cannot place right now is kept, as everywhere else.
  */
 async function lookupStoredSubscription(
-  subscriptionId: string
+  subscriptionId: string,
+  userId: string
 ): Promise<{ status: StripeStatusReport; subscription: Stripe.Subscription | null }> {
   try {
     const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    if ((await octreeSubscriptionsOf([subscription], userId)).length === 0) {
+      return { status: 'missing', subscription: null };
+    }
     return { status: effectiveSubscriptionStatus(subscription), subscription };
   } catch (error: any) {
     if (error?.code === 'resource_missing' || error?.statusCode === 404) {
@@ -468,7 +496,8 @@ export async function GET() {
     }
 
     const customerId = await findStripeCustomerId(supabase, user);
-    const subscription = customerId ? await findActiveSubscription(customerId, user.id) : null;
+    const found = customerId ? await findActiveSubscription(customerId, user.id) : null;
+    const subscription = found?.subscription ?? null;
 
     if (!subscription || !customerId) {
       // No live subscription, but the row still claims Pro: ask Stripe about
@@ -477,7 +506,7 @@ export async function GET() {
       // (and for the routes that read `is_pro` directly).
       let storedStatus: StripeStatusReport = null;
       if (rowClaimsPro(usageData, hasUnlimited) && usageData.stripe_subscription_id) {
-        const stored = await lookupStoredSubscription(usageData.stripe_subscription_id);
+        const stored = await lookupStoredSubscription(usageData.stripe_subscription_id, user.id);
         storedStatus = stored.status;
         if (isRevokingStripeStatus(storedStatus)) {
           const previousStatus = usageData.subscription_status ?? null;
@@ -518,7 +547,13 @@ export async function GET() {
       });
     }
 
-    await updateSubscriptionInDB(admin, user.id, customerId, subscription, usageData);
+    // A subscription kept only because Stripe could not say which products
+    // are Octree's is reported (nobody loses Pro to a failed lookup) but not
+    // written: the row must not remember another product's subscription as
+    // the user's plan. The next read that can place it writes it.
+    if (found?.sure) {
+      await updateSubscriptionInDB(admin, user.id, customerId, subscription, usageData);
+    }
 
     return NextResponse.json({
       hasSubscription: true,

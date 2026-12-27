@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 vi.mock('@/lib/stripe', () => ({ stripe: {} }));
 
 import {
+  EARLY_OCTREE_PRICE_IDS,
   classifySubscription,
   octreeSubscriptionsOf,
   placeSubscriptions,
@@ -63,6 +64,13 @@ describe('classifySubscription (what the subscription itself says)', () => {
     // The two retired prices, known by id.
     expect(classifySubscription(onPrice({ id: STRIPE_PRICE_IDS.proAnnual }), USER)).toBe('octree');
     expect(classifySubscription(onPrice({ id: STRIPE_PRICE_IDS.pro }, { metadata: { user_id: 'old-id' } }), USER)).toBe('octree');
+  });
+
+  it('no metadata at all, on a price sold before the two retired ones: ours (the checkout wrote no subscription metadata until 2026-01-11)', () => {
+    expect(EARLY_OCTREE_PRICE_IDS.length).toBeGreaterThan(0);
+    for (const id of EARLY_OCTREE_PRICE_IDS) {
+      expect(classifySubscription(onPrice({ id, lookup_key: null, metadata: {} }), USER)).toBe('octree');
+    }
   });
 
   it('untagged, not naming this user, on a price we do not know: cannot tell', () => {
@@ -185,6 +193,19 @@ describe('octreeSubscriptionsOf', () => {
       expect(retrieve).toHaveBeenCalledWith(STRIPE_PRICE_IDS.proAnnual);
     });
 
+    it('counts the products of the prices sold before them: a custom price on one is Octree’s', async () => {
+      const { client, retrieve } = reader(['prod_octree_monthly']);
+      retrieve.mockImplementation(async (id: string) => {
+        if (id === EARLY_OCTREE_PRICE_IDS[0]) return { product: 'prod_octree_early' };
+        throw Object.assign(new Error('No such price'), { code: 'resource_missing' });
+      });
+      const early = onPrice({ id: 'price_early_custom', product: 'prod_octree_early' }, { id: 'sub_early' });
+
+      const kept = await octreeSubscriptionsOf([early], USER, { client });
+
+      expect(kept.map((s) => s.id)).toEqual(['sub_early']);
+    });
+
     it('reads the products once per server instance', async () => {
       const { client, list, retrieve } = reader();
       const foreign = onPrice({ id: 'price_renamer', product: 'prod_renamer' });
@@ -194,7 +215,8 @@ describe('octreeSubscriptionsOf', () => {
       await octreeSubscriptionsOf([foreign, foreign], USER, { client });
 
       expect(list).toHaveBeenCalledTimes(1);
-      expect(retrieve).toHaveBeenCalledTimes(2);
+      // The two retired prices and the ones sold before them, each once.
+      expect(retrieve).toHaveBeenCalledTimes(2 + EARLY_OCTREE_PRICE_IDS.length);
     });
   });
 

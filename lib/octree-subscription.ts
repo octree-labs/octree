@@ -18,12 +18,14 @@ import { PRICE_LOOKUP_KEYS, PRICE_METADATA_KEY } from '@/lib/stripe-prices';
  *
  * - `metadata.app` is set: only when it is ours (a tag always decides; every
  *   subscription the checkout route starts carries it, lib/checkout-plans.ts);
- * - otherwise (subscriptions from before the tag, and ones created by hand in
- *   the dashboard, which have no metadata at all):
+ * - otherwise (subscriptions from before the tag; ones from before
+ *   2026-01-11, when the checkout wrote `user_id` on the Checkout Session
+ *   only, and ones created by hand in the dashboard, have no metadata at all):
  *   - it names this user (`metadata.user_id`), or
  *   - it bills an Octree price: a catalogue price (lookup key or
- *     `octree_plan` metadata, lib/stripe-prices.ts) or one of the two retired
- *     prices (lib/stripe-config.ts), or
+ *     `octree_plan` metadata, lib/stripe-prices.ts), one of the two retired
+ *     prices (lib/stripe-config.ts) or one of the prices sold before them
+ *     (`EARLY_OCTREE_PRICE_IDS`), or
  *   - it bills a product that carries one of those prices (a custom price
  *     added to an Octree product in the dashboard). This is the only step
  *     that asks Stripe, once per server instance, and only for a
@@ -64,7 +66,24 @@ export interface OctreeProductReader {
 }
 
 const LOOKUP_KEY_PREFIX = 'octree_';
-const RETIRED_PRICE_IDS: ReadonlySet<string> = new Set(Object.values(STRIPE_PRICE_IDS));
+
+/**
+ * The prices the checkout route sold from 2026-01-05 until the two in
+ * lib/stripe-config.ts replaced them on 2026-01-20 (that file's git history;
+ * the ids of the Stripe mode in use, chosen as lib/stripe-config.ts does).
+ * A subscription bought before 2026-01-11 has no metadata, so only its price
+ * (or its product) says it is Octree's.
+ */
+export const EARLY_OCTREE_PRICE_IDS: readonly string[] = process.env.STRIPE_SECRET_KEY?.startsWith('sk_live_')
+  ? [
+      'price_1SljeIGiQyLSHGp2218XpKqY',
+      'price_1Sk6yqGiQyLSHGp2KE9FeLIV',
+      'price_1SqiYyGiQyLSHGp2Tdy1FFCy',
+      'price_1SqiZzGiQyLSHGp2nYcdGQYL',
+    ]
+  : ['price_1SlcAwGiQyLSHGp20kQ1Maq3', 'price_1Sm1xOGiQyLSHGp2h5H1FrDN'];
+
+const RETIRED_PRICE_IDS: ReadonlySet<string> = new Set([...Object.values(STRIPE_PRICE_IDS), ...EARLY_OCTREE_PRICE_IDS]);
 /** The plans' list prices; a regional price sits on the same product (lib/stripe-prices.ts). */
 const PLAN_LOOKUP_KEYS = [PRICE_LOOKUP_KEYS.monthly, PRICE_LOOKUP_KEYS.annual, PRICE_LOOKUP_KEYS.semester];
 
@@ -103,19 +122,28 @@ let productIdsOnce: Promise<ReadonlySet<string>> | null = null;
 
 async function loadOctreeProductIds(client: OctreeProductReader): Promise<ReadonlySet<string>> {
   const ids = new Set<string>();
-  const keyed = await client.prices.list({ lookup_keys: PLAN_LOOKUP_KEYS, limit: 100 });
+  // One round of requests, not one after the other: the first status read
+  // of a server instance waits for all of them.
+  const [keyed, retired] = await Promise.all([
+    client.prices.list({ lookup_keys: PLAN_LOOKUP_KEYS, limit: 100 }),
+    Promise.all(
+      [...RETIRED_PRICE_IDS].map(async (priceId) => {
+        try {
+          return productIdOf(await client.prices.retrieve(priceId));
+        } catch (error: any) {
+          // The configured id belongs to the other Stripe mode, or is gone.
+          if (error?.code !== 'resource_missing') throw error;
+          return null;
+        }
+      })
+    ),
+  ]);
   for (const price of keyed.data) {
     const id = productIdOf(price);
     if (id) ids.add(id);
   }
-  for (const priceId of RETIRED_PRICE_IDS) {
-    try {
-      const id = productIdOf(await client.prices.retrieve(priceId));
-      if (id) ids.add(id);
-    } catch (error: any) {
-      // The configured id belongs to the other Stripe mode, or is gone.
-      if (error?.code !== 'resource_missing') throw error;
-    }
+  for (const id of retired) {
+    if (id) ids.add(id);
   }
   return ids;
 }

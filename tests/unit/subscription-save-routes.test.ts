@@ -157,6 +157,59 @@ describe('authorization (shared by every route)', () => {
   });
 });
 
+describe('a customer that also carries a subscription that is not this user’s (the Stripe account is shared)', () => {
+  // The customer is found by email, and a free-trial checkout is opened on
+  // it: the other product's `active` subscription then sits next to the
+  // user's own Octree trial (`trialing`).
+  const other = subscription({ id: 'sub_other', status: 'active', metadata: { app: 'another-product', user_id: 'someone' } });
+  const trial = subscription({ id: 'sub_trial', status: 'trialing', metadata: { app: 'octree', user_id: 'user-1' } });
+
+  function signedInWithBoth(subs: Array<ReturnType<typeof subscription>>) {
+    signedInWith(null);
+    mocks.subscriptionsList.mockImplementation(async (params: any) => ({
+      data: subs.filter((sub) => sub.status === params.status && params.customer === 'cus_1'),
+    }));
+  }
+
+  it('"Cancel trial" cancels the user’s own trial, not the other subscription', async () => {
+    signedInWithBoth([other, trial]);
+
+    const res = await cancel(post({ feedback: 'unused' }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.subscriptionsUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_trial', expect.objectContaining({ cancel_at_period_end: true }));
+  });
+
+  it('the cancel dialog is told about the trial, so it offers nothing to save', async () => {
+    signedInWithBoth([other, trial]);
+
+    const res = await offers();
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      subscription: { id: 'sub_trial', status: 'trialing', save_offer_available: false, discount_available: false },
+    });
+  });
+
+  it('prefers the user’s own active subscription over a newer one that is not theirs', async () => {
+    const own = subscription({ id: 'sub_own', status: 'active', metadata: { app: 'octree', user_id: 'user-1' } });
+    signedInWithBoth([other, own]);
+
+    await cancel(post({ feedback: 'unused' }));
+
+    expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_own', expect.anything());
+  });
+
+  it('is unchanged when no live subscription names the user (a subscription created by hand has no metadata)', async () => {
+    signedInWithBoth([subscription({ id: 'sub_comped' })]);
+
+    await cancel(post({ feedback: 'unused' }));
+
+    expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_comped', expect.anything());
+  });
+});
+
 describe('GET /api/subscription/offers', () => {
   it('describes the subscription and captures cancel_flow_opened', async () => {
     signedInWith(subscription());

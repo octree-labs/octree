@@ -119,6 +119,24 @@ export function isProStatus(status: string): boolean {
 }
 
 /**
+ * Whether a subscription was opened for this Octree user: the checkout route
+ * writes `metadata.user_id` on every subscription it starts
+ * (lib/checkout-plans.ts). A Stripe customer is found by email and the Stripe
+ * account is shared with another product, so one customer can carry a
+ * subscription that is not this user's Octree plan next to the one that is.
+ * The routes that pick "the user's subscription" (GET /api/subscription-status,
+ * lib/subscription-save.ts) take one that names the user first: otherwise an
+ * `active` subscription of the other product is picked over the user's own
+ * `trialing` one, and "Cancel trial" cancels the wrong subscription.
+ */
+export function isSubscriptionOfUser(
+  subscription: { metadata?: Stripe.Metadata | null },
+  userId: string | null | undefined
+): boolean {
+  return !!userId && subscription.metadata?.user_id === userId;
+}
+
+/**
  * True when any discount is attached. `discounts` is the current field;
  * `discount` is the deprecated single-discount view older API versions fill.
  */

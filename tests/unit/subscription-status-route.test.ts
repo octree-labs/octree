@@ -191,6 +191,45 @@ describe('GET /api/subscription-status: when the subscription RPC runs', () => {
     expect(mocks.adminRpc).not.toHaveBeenCalled();
     expect(mocks.subscriptionsRetrieve).not.toHaveBeenCalled();
   });
+
+  describe('a customer that also carries a subscription that is not this user’s (the Stripe account is shared)', () => {
+    const other = stripeSubscription({ id: 'sub_other', status: 'active', metadata: { app: 'another-product', user_id: 'someone' } });
+    const trial = stripeSubscription({ id: 'sub_trial', status: 'trialing', metadata: { app: 'octree', user_id: 'user-1' } });
+
+    it('reports the user’s own trial, not the other active subscription: the billing card is about the trial', async () => {
+      mocks.subscriptionsList.mockResolvedValue({ data: [trial, other] });
+
+      const res = await GET();
+      const body = await res.json();
+
+      expect(body.subscription.id).toBe('sub_trial');
+      expect(body.subscription.status).toBe('trialing');
+      expect(mocks.adminRpc).toHaveBeenCalledWith(
+        'update_user_subscription_status',
+        expect.objectContaining({ p_stripe_subscription_id: 'sub_trial', p_subscription_status: 'trialing' })
+      );
+    });
+
+    it('prefers the user’s own active subscription whatever order Stripe lists them in', async () => {
+      const own = stripeSubscription({ metadata: { user_id: 'user-1' } });
+      mocks.subscriptionsList.mockResolvedValue({ data: [other, own] });
+
+      const body = await (await GET()).json();
+
+      expect(body.subscription.id).toBe('sub_1');
+    });
+
+    it('is unchanged when no live subscription names the user', async () => {
+      mocks.subscriptionsList.mockResolvedValue({
+        data: [stripeSubscription({ id: 'sub_past', status: 'past_due', metadata: { user_id: 'user-1' } }), stripeSubscription()],
+      });
+
+      const body = await (await GET()).json();
+
+      // The untagged active one, as before: a delinquent own subscription does not outrank it.
+      expect(body.subscription.id).toBe('sub_1');
+    });
+  });
 });
 
 /**

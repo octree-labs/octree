@@ -24,6 +24,7 @@ import {
   appliedCouponId,
   effectiveSubscriptionStatus,
   isProStatus,
+  isSubscriptionOfUser,
   pausePaidThrough,
   pauseResumesAt,
   subscriptionHasDiscount,
@@ -172,10 +173,26 @@ async function findStripeCustomerId(
  * wins: this route runs on every page load, and a free user with a customer
  * record would otherwise cost one Stripe round trip per status looked up
  * before answering "no subscription".
+ *
+ * A live subscription that names this user (`isSubscriptionOfUser`) comes
+ * before any other: the customer is found by email on a Stripe account
+ * shared with another product, and that product's `active` subscription
+ * must not be shown in place of the user's own Octree trial (`trialing`),
+ * which the billing card and "Cancel trial" are about. With no live
+ * subscription of the user's own the order is unchanged.
  */
 const STATUS_LOOKUP_ORDER = ['active', 'trialing', 'past_due', 'unpaid'] as const;
+const LIVE_STATUS_ORDER = ['active', 'trialing'] as const;
 
-function pickSubscription<T extends Pick<Stripe.Subscription, 'status'>>(subscriptions: T[]): T | null {
+function pickSubscription<T extends Pick<Stripe.Subscription, 'status'> & { metadata?: Stripe.Metadata | null }>(
+  subscriptions: T[],
+  userId?: string
+): T | null {
+  const own = subscriptions.filter((sub) => isSubscriptionOfUser(sub, userId));
+  for (const status of LIVE_STATUS_ORDER) {
+    const found = own.find((sub) => sub.status === status);
+    if (found) return found;
+  }
   for (const status of STATUS_LOOKUP_ORDER) {
     const found = subscriptions.find((sub) => sub.status === status);
     if (found) return found;
@@ -184,14 +201,15 @@ function pickSubscription<T extends Pick<Stripe.Subscription, 'status'>>(subscri
 }
 
 async function findActiveSubscription(
-  customerId: string
+  customerId: string,
+  userId: string
 ): Promise<Stripe.Subscription | null> {
   const subs = await stripe.subscriptions.list({
     customer: customerId,
     status: 'all',
     limit: 20,
   });
-  return pickSubscription(subs.data);
+  return pickSubscription(subs.data, userId);
 }
 
 function buildUsageResponse(
@@ -450,7 +468,7 @@ export async function GET() {
     }
 
     const customerId = await findStripeCustomerId(supabase, user);
-    const subscription = customerId ? await findActiveSubscription(customerId) : null;
+    const subscription = customerId ? await findActiveSubscription(customerId, user.id) : null;
 
     if (!subscription || !customerId) {
       // No live subscription, but the row still claims Pro: ask Stripe about

@@ -10,6 +10,7 @@ import {
   SAVE_COUPON_PERCENT_OFF,
   SAVE_ONCE_COUPON_ID,
   SAVE_ONCE_PERCENT_OFF,
+  isSubscriptionOfUser,
   pausePaidThrough,
   pauseResumesAt,
   subscriptionPeriod,
@@ -37,15 +38,29 @@ function fail(status: number, error: string): OwnedSubscriptionResult {
   return { ok: false, response: NextResponse.json({ error }, { status }) };
 }
 
-/** The customer's active subscription, else their trialing one, else null. */
+/**
+ * The customer's active subscription, else their trialing one, else null.
+ *
+ * With `userId`, a subscription that names the user (`isSubscriptionOfUser`)
+ * comes first, active before trialing. The customer is found by email on a
+ * Stripe account shared with another product, so it can carry that product's
+ * `active` subscription next to the user's own Octree trial (`trialing`);
+ * "Cancel trial" has to act on the trial, not on the other one. With no
+ * subscription of the user's own the pick is what it was.
+ */
 export async function findLiveSubscription(
-  customerId: string
+  customerId: string,
+  userId?: string | null
 ): Promise<Stripe.Subscription | null> {
+  let fallback: Stripe.Subscription | null = null;
   for (const status of ['active', 'trialing'] as const) {
-    const subs = await stripe.subscriptions.list({ customer: customerId, status, limit: 1 });
-    if (subs.data[0]) return subs.data[0];
+    const subs = await stripe.subscriptions.list({ customer: customerId, status, limit: userId ? 10 : 1 });
+    const own = subs.data.find((sub) => isSubscriptionOfUser(sub, userId));
+    if (own) return own;
+    fallback ??= subs.data[0] ?? null;
+    if (!userId && fallback) return fallback;
   }
-  return null;
+  return fallback;
 }
 
 export async function requireOwnedSubscription(): Promise<OwnedSubscriptionResult> {
@@ -60,7 +75,7 @@ export async function requireOwnedSubscription(): Promise<OwnedSubscriptionResul
   const customer = await resolveStripeCustomer(supabase, user);
   if (!customer) return fail(404, 'No customer found for this user');
 
-  const subscription = await findLiveSubscription(customer.customerId);
+  const subscription = await findLiveSubscription(customer.customerId, user.id);
   if (!subscription) return fail(404, 'No active subscription found');
 
   if (subscription.customer !== customer.customerId) {

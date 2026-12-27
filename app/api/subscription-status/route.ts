@@ -217,7 +217,11 @@ async function findActiveSubscription(
     status: 'all',
     limit: 20,
   });
-  const placed = await placeSubscriptions(subs.data, userId);
+  // Only a subscription in a status that can be picked is placed: a former
+  // subscriber's cancelled ones must not cost this route, which runs on
+  // every page load, a product lookup.
+  const pickable = subs.data.filter((sub) => (STATUS_LOOKUP_ORDER as readonly string[]).includes(sub.status));
+  const placed = await placeSubscriptions(pickable, userId);
   const sure = placed.filter((entry) => entry.as === 'octree').map((entry) => entry.subscription);
   const unsure = placed.filter((entry) => entry.as === 'unsure').map((entry) => entry.subscription);
   const subscription = pickSubscription([...sure, ...unsure], userId);

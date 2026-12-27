@@ -596,6 +596,22 @@ describe('GET /api/subscription-status: first_purchase_offer', () => {
       expect(mocks.pricesList).not.toHaveBeenCalled();
     });
 
+    it('a cancelled subscription that cannot be placed costs no product lookup (a former subscriber’s page loads)', async () => {
+      const longGone = stripeSubscription({
+        id: 'sub_2025',
+        status: 'canceled',
+        metadata: {},
+        items: { data: [itemOn({ id: 'price_2025', product: 'prod_2025' })] },
+      });
+      mocks.subscriptionsList.mockResolvedValue({ data: [longGone, renamer({ status: 'incomplete_expired' })] });
+
+      const body = await (await GET()).json();
+
+      expect(body.hasSubscription).toBe(false);
+      expect(mocks.pricesList).not.toHaveBeenCalled();
+      expect(mocks.pricesRetrieve).not.toHaveBeenCalled();
+    });
+
     it('one created by hand with no metadata for the other product is left out too', async () => {
       mocks.subscriptionsList.mockResolvedValue({ data: [renamer({ metadata: {} })] });
       expect((await (await GET()).json()).hasSubscription).toBe(false);

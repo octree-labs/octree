@@ -3,6 +3,7 @@ import type Stripe from 'stripe';
 
 import { createClient } from '@/lib/supabase/server';
 import { stripe } from '@/lib/stripe';
+import { octreeSubscriptionsOf } from '@/lib/octree-subscription';
 import { resolveStripeCustomer } from '@/lib/stripe-customer';
 import {
   SAVE_COUPON_ID,
@@ -39,26 +40,29 @@ function fail(status: number, error: string): OwnedSubscriptionResult {
 }
 
 /**
- * The customer's active subscription, else their trialing one, else null.
+ * The user's active Octree subscription on this customer, else their
+ * trialing one, else null.
  *
- * With `userId`, a subscription that names the user (`isSubscriptionOfUser`)
- * comes first, active before trialing. The customer is found by email on a
- * Stripe account shared with another product, so it can carry that product's
- * `active` subscription next to the user's own Octree trial (`trialing`);
- * "Cancel trial" has to act on the trial, not on the other one. With no
- * subscription of the user's own the pick is what it was.
+ * The customer is found by email on a Stripe account shared with another
+ * product, so it can carry a subscription that is not the user's Octree
+ * plan. Only Octree's are candidates (`octreeSubscriptionsOf`): these routes
+ * cancel, pause and discount, and must never do that to another product's
+ * subscription. Among them, one that names the user
+ * (`isSubscriptionOfUser`) comes first, active before trialing: "Cancel
+ * trial" has to act on the user's own trial. Otherwise the newest active
+ * one, then the newest trialing one.
  */
 export async function findLiveSubscription(
   customerId: string,
-  userId?: string | null
+  userId: string
 ): Promise<Stripe.Subscription | null> {
   let fallback: Stripe.Subscription | null = null;
   for (const status of ['active', 'trialing'] as const) {
-    const subs = await stripe.subscriptions.list({ customer: customerId, status, limit: userId ? 10 : 1 });
-    const own = subs.data.find((sub) => isSubscriptionOfUser(sub, userId));
+    const subs = await stripe.subscriptions.list({ customer: customerId, status, limit: 10 });
+    const octree = await octreeSubscriptionsOf(subs.data, userId);
+    const own = octree.find((sub) => isSubscriptionOfUser(sub, userId));
     if (own) return own;
-    fallback ??= subs.data[0] ?? null;
-    if (!userId && fallback) return fallback;
+    fallback ??= octree[0] ?? null;
   }
   return fallback;
 }

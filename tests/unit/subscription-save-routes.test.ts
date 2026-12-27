@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   resolveStripeCustomer: vi.fn(),
   subscriptionsList: vi.fn(),
   subscriptionsUpdate: vi.fn(),
+  pricesList: vi.fn(),
+  pricesRetrieve: vi.fn(),
   couponsRetrieve: vi.fn(),
   couponsCreate: vi.fn(),
   captureEvent: vi.fn(),
@@ -30,6 +32,7 @@ vi.mock('@/lib/stripe-customer', () => ({
 vi.mock('@/lib/stripe', () => ({
   stripe: {
     subscriptions: { list: mocks.subscriptionsList, update: mocks.subscriptionsUpdate },
+    prices: { list: mocks.pricesList, retrieve: mocks.pricesRetrieve },
     coupons: { retrieve: mocks.couponsRetrieve, create: mocks.couponsCreate },
   },
 }));
@@ -45,6 +48,7 @@ import { POST as resume } from '@/app/api/subscription/resume/route';
 import { POST as discount } from '@/app/api/subscription/discount/route';
 import { POST as cancel } from '@/app/api/cancel-subscription/route';
 import { POST as saveOffer } from '@/app/api/subscription/save-offer/route';
+import { resetOctreeProductIdsForTests } from '@/lib/octree-subscription';
 
 const user = { id: 'user-1', email: 'payer@example.com' };
 
@@ -67,6 +71,8 @@ function subscription(overrides: Record<string, unknown> = {}) {
     discounts: [],
     discount: null,
     items: { data: [{ price: { unit_amount: 999, currency: 'usd', recurring: { interval: 'month' } } }] },
+    // Every subscription the checkout route starts names its user.
+    metadata: { user_id: 'user-1' },
     ...overrides,
   };
 }
@@ -94,6 +100,11 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, 'error').mockImplementation(() => {});
   mocks.couponsRetrieve.mockResolvedValue({ id: 'save50-2mo', percent_off: 50, duration_in_months: 2 });
+  // The products Octree's plans are sold on, for a subscription only its
+  // product can place (lib/octree-subscription.ts).
+  resetOctreeProductIdsForTests();
+  mocks.pricesList.mockResolvedValue({ data: [{ product: 'prod_octree_monthly' }] });
+  mocks.pricesRetrieve.mockRejectedValue(Object.assign(new Error('No such price'), { code: 'resource_missing' }));
 });
 
 describe('authorization (shared by every route)', () => {
@@ -202,11 +213,86 @@ describe('a customer that also carries a subscription that is not this user’s 
   });
 
   it('is unchanged when no live subscription names the user (a subscription created by hand has no metadata)', async () => {
-    signedInWithBoth([subscription({ id: 'sub_comped' })]);
+    const comped = subscription({
+      id: 'sub_comped',
+      metadata: {},
+      items: { data: [{ price: { id: 'price_monthly', lookup_key: 'octree_pro_monthly', unit_amount: 2997, currency: 'usd', recurring: { interval: 'month' } } }] },
+    });
+    signedInWithBoth([comped]);
 
     await cancel(post({ feedback: 'unused' }));
 
     expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_comped', expect.anything());
+    expect(mocks.pricesList).not.toHaveBeenCalled();
+  });
+});
+
+describe('a customer whose only live subscription is to another product on the shared Stripe account', () => {
+  // Untagged, with that product's own user id, on that product's price.
+  const renamer = (overrides: Record<string, unknown> = {}) =>
+    subscription({
+      id: 'sub_renamer',
+      metadata: { user_id: 'renamer-user-7' },
+      items: { data: [{ price: { id: 'price_renamer', product: 'prod_renamer', unit_amount: 1000, currency: 'usd', recurring: { interval: 'month' } } }] },
+      ...overrides,
+    });
+  const routes: Array<[string, () => Promise<Response>]> = [
+    ['offers', () => offers()],
+    ['pause', () => pause(post({ months: 1 }))],
+    ['resume', () => resume()],
+    ['discount', () => discount()],
+    ['cancel', () => cancel(post({ feedback: 'unused' }))],
+    ['save offer', () => saveOffer(post({ feedback: 'too_expensive' }))],
+  ];
+
+  it.each(routes)('%s answers 404 and never touches that subscription', async (_name, call) => {
+    signedInWith(renamer());
+
+    const res = await call();
+
+    expect(res.status).toBe(404);
+    await expect(res.json()).resolves.toEqual({ error: 'No active subscription found' });
+    expect(mocks.subscriptionsUpdate).not.toHaveBeenCalled();
+    expect(mocks.couponsCreate).not.toHaveBeenCalled();
+  });
+
+  it.each(['active', 'trialing'])('cancel leaves it alone while it is %s', async (status) => {
+    signedInWith(renamer({ status }));
+
+    expect((await cancel(post({ feedback: 'unused' }))).status).toBe(404);
+    expect(mocks.subscriptionsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('one tagged for another app is left alone without asking Stripe about products', async () => {
+    signedInWith(renamer({ metadata: { app: 'another-product', user_id: 'user-1' } }));
+
+    expect((await discount()).status).toBe(404);
+    expect(mocks.subscriptionsUpdate).not.toHaveBeenCalled();
+    expect(mocks.pricesList).not.toHaveBeenCalled();
+  });
+
+  it('a subscription created by hand on an Octree product is still the user’s to cancel', async () => {
+    const comped = subscription({
+      id: 'sub_comped',
+      metadata: {},
+      items: { data: [{ price: { id: 'price_custom', product: 'prod_octree_monthly', unit_amount: 0, currency: 'usd', recurring: { interval: 'month' } } }] },
+    });
+    signedInWith(comped);
+
+    const res = await cancel(post({ feedback: 'unused' }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_comped', expect.objectContaining({ cancel_at_period_end: true }));
+  });
+
+  it('while Stripe cannot say which products are Octree’s, the subscription can still be cancelled', async () => {
+    mocks.pricesList.mockRejectedValue(new Error('stripe is down'));
+    signedInWith(renamer());
+
+    const res = await cancel(post({ feedback: 'unused' }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_renamer', expect.objectContaining({ cancel_at_period_end: true }));
   });
 });
 

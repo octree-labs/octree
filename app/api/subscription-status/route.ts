@@ -18,6 +18,7 @@ import {
   type RevokingStripeStatus,
   type StripeStatusReport,
 } from '@/lib/subscription/entitlement';
+import { octreeSubscriptionsOf } from '@/lib/octree-subscription';
 import { resolveStripeCustomer } from '@/lib/stripe-customer';
 import { resolveFirstPurchaseOffer } from '@/lib/first-purchase-offer-server';
 import {
@@ -180,6 +181,10 @@ async function findStripeCustomerId(
  * must not be shown in place of the user's own Octree trial (`trialing`),
  * which the billing card and "Cancel trial" are about. With no live
  * subscription of the user's own the order is unchanged.
+ *
+ * Only the customer's Octree subscriptions are candidates at all
+ * (`octreeSubscriptionsOf`): a subscription to another product on the same
+ * customer never makes the user Octree Pro.
  */
 const STATUS_LOOKUP_ORDER = ['active', 'trialing', 'past_due', 'unpaid'] as const;
 const LIVE_STATUS_ORDER = ['active', 'trialing'] as const;
@@ -209,7 +214,7 @@ async function findActiveSubscription(
     status: 'all',
     limit: 20,
   });
-  return pickSubscription(subs.data, userId);
+  return pickSubscription(await octreeSubscriptionsOf(subs.data, userId), userId);
 }
 
 function buildUsageResponse(

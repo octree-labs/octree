@@ -7,16 +7,10 @@ import { requireOwnedSubscription, subscriptionSummary } from '@/lib/subscriptio
 import {
   cancellationComment,
   isCancelFeedback,
-  subscriptionPeriod,
   trimCancelComment,
   trimMissingFeature,
 } from '@/lib/stripe-subscription';
-import { PRICE_MIGRATED_KEY } from '@/lib/subscription/price-migration';
-import {
-  priceIncreaseRefund,
-  priceIncreaseRefundAlert,
-  type RefundInvoice,
-} from '@/lib/subscription/price-increase-refund';
+import { priceIncreaseRefundOwed } from '@/lib/subscription/price-increase-refund-alert';
 import { AnalyticsEvents } from '@/lib/analytics/events';
 import {
   captureServerEventAfterResponse,
@@ -24,36 +18,20 @@ import {
 } from '@/lib/posthog-server';
 
 /**
- * A subscription moved to an increased price and cancelled within 14 days
- * of the first charge at it is owed the unused part of that period
- * (lib/subscription/price-increase-refund.ts). The owner is told by ops
- * email and issues the refund in Stripe by hand; nothing here moves money.
- * Never throws: a failure is logged and the cancellation stands.
+ * The refund a subscription is owed when it was moved to an increased price
+ * and is cancelled within 14 days of the first charge at it
+ * (lib/subscription/price-increase-refund.ts), for the dialog to announce.
+ * The owner is told by the Stripe webhook, which sees this cancellation and
+ * every other kind (lib/subscription/price-increase-refund-alert.ts), and
+ * issues the refund in Stripe by hand; nothing here moves money. Never
+ * throws: a failure is logged and the cancellation stands.
  */
 async function priceIncreaseRefundFor(subscription: Stripe.Subscription): Promise<{ amountCents: number; currency: string } | null> {
-  if (!subscription.metadata?.[PRICE_MIGRATED_KEY]) return null;
-  const suffix = subscription.id.slice(-6);
   try {
-    const invoices = await stripe.invoices.list({ subscription: subscription.id, status: 'paid', limit: 10 });
-    const refund = priceIncreaseRefund({
-      metadata: subscription.metadata,
-      invoices: invoices.data as unknown as RefundInvoice[],
-      now: new Date(),
-      fallbackPeriod: subscriptionPeriod(subscription),
-    });
-    if (!refund) return null;
-    try {
-      // Loaded here: lib/email/client.ts builds the Resend client on import
-      // and throws without a key, which must never stop a cancellation.
-      const { sendOpsEmail } = await import('@/lib/ops/alert-email');
-      const sent = await sendOpsEmail(priceIncreaseRefundAlert(subscription.id, refund));
-      if (!sent.sent) console.error(`[price-change] refund alert for sub …${suffix} not sent: ${sent.reason}`);
-    } catch (emailError) {
-      console.error(`[price-change] refund alert for sub …${suffix} not sent:`, emailError);
-    }
-    return { amountCents: refund.refundCents, currency: refund.currency };
+    const refund = await priceIncreaseRefundOwed(stripe, subscription);
+    return refund ? { amountCents: refund.refundCents, currency: refund.currency } : null;
   } catch (error) {
-    console.error(`[price-change] could not check the price-increase refund for sub …${suffix}:`, error);
+    console.error(`[price-change] could not check the price-increase refund for sub …${subscription.id.slice(-6)}:`, error);
     return null;
   }
 }

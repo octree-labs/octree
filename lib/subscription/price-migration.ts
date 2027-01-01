@@ -35,11 +35,14 @@ import {
  * lib/subscription/price-migration-run.ts) names the subscriber's own renewal
  * date. Nobody is charged the new price unless both hold for that charge:
  *
- *   (a) the first notice is at least PRICE_NOTICE_DAYS old on the renewal
- *       date, and
+ *   (a) the first notice is at least PRICE_NOTICE_DAYS and at most
+ *       PRICE_NOTICE_MAX_DAYS old on the renewal date, and
  *   (b) a follow-up naming that renewal date went out no more than
  *       REMINDER_MAX_DAYS calendar days and at least
- *       REMINDER_MIN_BUSINESS_DAYS business days (Mon-Fri, UTC) before it.
+ *       REMINDER_MIN_BUSINESS_DAYS business days (Mon-Fri) before it.
+ *
+ * The renewal's calendar date, the day a follow-up goes out and the window
+ * between them are read in BILLING_TIME_ZONE (see `billingDay`).
  *
  * A subscription that cannot be reminded in time for a renewal is not moved
  * for it: that renewal bills the old price and the next cycle gets its own
@@ -66,6 +69,21 @@ export const PRICE_MIGRATED_KEY = 'octree_price_migrated_at';
 export const PRICE_CHANGE_ACK_KEY = 'octree_price_change_ack';
 /** Days between the notice and the first renewal at the new price. */
 export const PRICE_NOTICE_DAYS = 30;
+/**
+ * A first notice older than this on the renewal date no longer covers that
+ * renewal (a notice of a change is given at least 30 and at most 90 days
+ * before it takes effect): the subscriber gets a new notice first.
+ */
+export const PRICE_NOTICE_MAX_DAYS = 90;
+/**
+ * The zone calendar dates are read in: the provider's own (Ontario), which
+ * is also where the notice rules followed here come from. A UTC date is a
+ * day late for an evening renewal in North America: "renews on the 16th"
+ * for a charge at 8 pm on the 15th.
+ */
+export const BILLING_TIME_ZONE = 'America/Toronto';
+/** How that zone is named to a subscriber, next to the renewal date. */
+export const BILLING_TIME_ZONE_LABEL = 'Eastern Time';
 /** The email provider's id of the first notice. */
 export const PRICE_NOTICE_RESEND_ID_KEY = 'octree_price_notice_resend_id';
 /** ISO date the follow-up went out. */
@@ -264,13 +282,22 @@ function renewalGate(
   if (renewal < effective) {
     return { action: 'skip', reason: `renewal ${renewal} is before ${effective}; it bills the old price`, target };
   }
+  const covers = isoDate(priceChangeEffectiveDate(new Date(sentMs), PRICE_NOTICE_MAX_DAYS));
+  if (renewal > covers) {
+    return {
+      action: 'needs-owner',
+      reason: `first notice (${sentAt}) is more than ${PRICE_NOTICE_MAX_DAYS} days before the ${renewal} renewal; send a new notice first (clear ${PRICE_NOTICE_SENT_KEY}, then price-change:notify)`,
+      target,
+    };
+  }
   return { target, renewal, effective };
 }
 
 /**
  * Whether to move a subscription to the new price today (the daily pass and
  * scripts/price-change-migrate.ts). Only when its next renewal is at least
- * PRICE_NOTICE_DAYS after the first notice, the notice period has passed,
+ * PRICE_NOTICE_DAYS and at most PRICE_NOTICE_MAX_DAYS after the first
+ * notice, the notice period has passed,
  * and a follow-up naming that renewal was sent inside its window
  * (`reminderWindow`), on an earlier day (so its delivery has been read),
  * and did not bounce.
@@ -312,7 +339,7 @@ export function migrateDecision(
   if (delivery.reminder === 'bounced') {
     return { action: 'needs-owner', reason: `follow-up for ${renewal} bounced`, target };
   }
-  if (reminder.sentAt.slice(0, 10) >= isoDate(now)) {
+  if (reminder.sentAt.slice(0, 10) >= billingDay(now)) {
     // Moved seconds after sending, a bounce could not show yet. The window
     // closes at least REMINDER_MIN_BUSINESS_DAYS before the renewal, so the
     // next daily run, which reads the follow-up's delivery first, is in time.
@@ -347,7 +374,8 @@ export interface ReminderOptions {
  *   too-late    the window has closed: this renewal bills the old price, the
  *               next one gets its own follow-up
  *   blocked     inside the window, but the business details are not configured
- *   needs-owner the first notice bounced, or no renewal date
+ *   needs-owner the first notice bounced or is too old for this renewal,
+ *               or no renewal date
  *
  * A follow-up for a renewal is sent at most once: any record naming the
  * renewal (even one still `pending`) means `sent`.
@@ -362,7 +390,7 @@ export function reminderDecision(subscription: SubscriptionLike, now: Date, opti
   if (reminder?.renewalDate === renewal) {
     return { action: 'sent', reason: `follow-up for ${renewal} sent on ${reminder.sentAt ?? '?'}`, renewalDate: renewal };
   }
-  const today = isoDate(now);
+  const today = billingDay(now);
   const window = reminderWindow(renewal);
   if (today < window.opens) {
     return { action: 'wait', reason: `follow-up for ${renewal} goes out from ${window.opens}`, renewalDate: renewal };
@@ -380,10 +408,23 @@ export function reminderDecision(subscription: SubscriptionLike, now: Date, opti
   return { action: 'remind', reason: `follow-up for ${renewal}`, renewalDate: renewal };
 }
 
-/** The UTC date of a subscription's next renewal (the end of its current period), or null. */
+/** The date of a subscription's next renewal (the end of its current period) in the billing zone, or null. */
 export function renewalDate(subscription: SubscriptionLike): string | null {
   const { end } = subscriptionPeriod(subscription);
-  return end === null ? null : isoDate(new Date(end * 1000));
+  return end === null ? null : billingDay(new Date(end * 1000));
+}
+
+const billingDayParts = new Intl.DateTimeFormat('en-CA', {
+  timeZone: BILLING_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+/** YYYY-MM-DD of a moment in BILLING_TIME_ZONE. */
+export function billingDay(date: Date): string {
+  const parts = Object.fromEntries(billingDayParts.formatToParts(date).map((part) => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
 function parseIsoDay(day: string): Date {
@@ -402,7 +443,7 @@ export function isBusinessDay(day: string): boolean {
   return weekday !== 0 && weekday !== 6;
 }
 
-/** The number of business days d (Mon-Fri, UTC) with from <= d < to. */
+/** The number of business days d (Mon-Fri) with from <= d < to. */
 export function businessDaysBetween(from: string, to: string): number {
   let count = 0;
   for (let day = from.slice(0, 10); day < to; day = addDays(day, 1)) {

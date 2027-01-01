@@ -222,7 +222,7 @@ describe('CancelDialog for a paid subscription (unchanged)', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'No thanks, cancel' }));
 
     expect(await screen.findByText('Renewal turned off')).toBeTruthy();
-    expect(screen.getByText(/the unused part of this period, .*24\.17, will be refunded to your card within 5 business days/)).toBeTruthy();
+    expect(screen.getByText(/the unused part of this period, .*24\.17, will be refunded to your original payment method within 5 business days/)).toBeTruthy();
   });
 
   it('says nothing about a refund otherwise', async () => {

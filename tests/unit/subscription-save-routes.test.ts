@@ -657,7 +657,7 @@ describe('POST /api/cancel-subscription: the refund after a price increase', () 
     vi.useRealTimers();
   });
 
-  it('within 14 days of the first charge at the new price: alerts the owner with the pro-rata amount and tells the dialog', async () => {
+  it('within 14 days of the first charge at the new price: tells the dialog the pro-rata amount', async () => {
     vi.setSystemTime(new Date('2027-01-20T12:00:00Z'));
     signedInWith(moved());
 
@@ -667,19 +667,18 @@ describe('POST /api/cancel-subscription: the refund after a price increase', () 
     expect(mocks.invoicesList).toHaveBeenCalledWith({ subscription: 'sub_1ABCDEFGHIJK9x8y7z', status: 'paid', limit: 10 });
     // 25 whole days left of 31, of $29.97: $24.17.
     await expect(res.json()).resolves.toMatchObject({ success: true, priceIncreaseRefund: { amountCents: 2417, currency: 'usd' } });
-    expect(mocks.sendOpsEmail).toHaveBeenCalledTimes(1);
-    const { subject, html } = mocks.sendOpsEmail.mock.calls[0][0];
-    expect(subject).toContain('$24.17');
-    expect(subject).toContain('9x8y7z');
-    expect(html).toContain('…9x8y7z');
-    expect(html).toContain('$29.97 on 2027-01-15');
-    expect(html).toContain('25 whole days');
-    expect(html).toContain('25/31');
-    expect(`${subject}${html}`).not.toContain('sub_1ABCDEFGHIJK9x8y7z');
-    expect(`${subject}${html}`).not.toContain('payer@example.com');
   });
 
-  it('on day 14 still counts; after that, no alert and no refund', async () => {
+  it('leaves telling the owner to the Stripe webhook, which sees every kind of cancellation', async () => {
+    vi.setSystemTime(new Date('2027-01-20T12:00:00Z'));
+    signedInWith(moved());
+    await cancel(post({ feedback: 'too_expensive' }));
+    expect(mocks.sendOpsEmail).not.toHaveBeenCalled();
+    // One write: the cancellation. The alert stamp is the webhook's.
+    expect(mocks.subscriptionsUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('on day 14 still counts; after that, no refund', async () => {
     vi.setSystemTime(new Date('2027-01-29T10:00:00Z'));
     signedInWith(moved());
     const inside = await (await cancel(post({ feedback: 'unused' }))).json();
@@ -711,23 +710,6 @@ describe('POST /api/cancel-subscription: the refund after a price increase', () 
     expect((await res.json()).priceIncreaseRefund).toBeNull();
     expect(mocks.invoicesList).not.toHaveBeenCalled();
     expect(mocks.sendOpsEmail).not.toHaveBeenCalled();
-  });
-
-  it('an alert that fails to send does not fail the cancellation, and is logged', async () => {
-    vi.setSystemTime(new Date('2027-01-20T12:00:00Z'));
-    mocks.sendOpsEmail.mockRejectedValue(new Error('resend down'));
-    signedInWith(moved());
-    const res = await cancel(post({ feedback: 'unused' }));
-    expect(res.status).toBe(200);
-    expect((await res.json()).priceIncreaseRefund).toMatchObject({ amountCents: 2417 });
-    expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', expect.objectContaining({ cancel_at_period_end: true }));
-    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('refund alert'), expect.any(Error));
-
-    vi.mocked(console.error).mockClear();
-    mocks.sendOpsEmail.mockResolvedValue({ sent: false, reason: 'OPS_ALERT_EMAIL is not set' });
-    signedInWith(moved());
-    expect((await cancel(post({ feedback: 'unused' }))).status).toBe(200);
-    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('OPS_ALERT_EMAIL is not set'));
   });
 
   it('an invoice lookup that fails does not fail the cancellation, and is logged', async () => {

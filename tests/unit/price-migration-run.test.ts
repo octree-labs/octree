@@ -14,6 +14,7 @@ import {
   isInReminderWindow,
 } from '@/lib/subscription/price-migration';
 import {
+  ReminderNotSentError,
   migrationNeedsReport,
   migrationSummary,
   migrationTable,
@@ -88,7 +89,7 @@ const priceFor = vi.fn(async () => newMonthly.id);
 const delivered: DeliveryCheck = async () => 'delivered';
 
 function options(stripe: MigrationStripe, send: SendReminder, day: string, extra: Record<string, unknown> = {}) {
-  return { stripe, apply: true, now: run15(day), priceFor, business, sendReminder: send, delivery: delivered, deliveryPauseMs: 0, appUrl: 'https://app.example.com', ...extra };
+  return { stripe, apply: true, now: run15(day), priceFor, business, sendReminder: send, delivery: delivered, deliveryPauseMs: 0, sendRetryDelaysMs: [0, 0], appUrl: 'https://app.example.com', ...extra };
 }
 
 const stamped = (renewal: string, sentAt: string, id = 'em_r') => ({
@@ -216,15 +217,15 @@ describe('runPriceMigration: the follow-up', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it('a failed send leaves the pending stamp: no second follow-up tomorrow, and no move', async () => {
+  it('a send that ends without an answer leaves the pending stamp: no second follow-up tomorrow, and no move', async () => {
     const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-15')];
     const { stripe, update } = fakeStripe(subs);
     const send: SendReminder = vi.fn(async () => {
       throw new Error('resend down for someone@example.com');
     });
     const report = await runPriceMigration(options(stripe, send, '2027-01-03'));
-    expect(send).toHaveBeenCalledTimes(2); // one retry with the same idempotency key
-    expect(vi.mocked(send).mock.calls[0][2]).toBe(vi.mocked(send).mock.calls[1][2]);
+    expect(send).toHaveBeenCalledTimes(3); // three tries, all with the same idempotency key
+    expect(new Set(vi.mocked(send).mock.calls.map((call) => call[2])).size).toBe(1);
     expect(report.rows[0].reminderResult).toBe('failed');
     expect(report.rows[0].reminderError).not.toContain('someone@example.com');
     expect(report.remindersFailed).toBe(1);
@@ -236,6 +237,104 @@ describe('runPriceMigration: the follow-up', () => {
     expect(tomorrow.rows[0].reminder.action).toBe('sent');
     expect(tomorrow.rows[0].decision.action).toBe('needs-owner');
     expect(update).not.toHaveBeenCalledWith('sub_1AAAAAAAAAAAAAa', expect.objectContaining({ items: expect.anything() }));
+  });
+
+  it('a send the provider refused outright clears the stamp, and the next run sends it', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-20')];
+    const { stripe, update } = fakeStripe(subs);
+    const refused: SendReminder = vi.fn(async () => {
+      throw new ReminderNotSentError('Too many requests for someone@example.com', true);
+    });
+    const report = await runPriceMigration(options(stripe, refused, '2027-01-07'));
+    expect(refused).toHaveBeenCalledTimes(3); // a rate limit is worth the two retries
+    expect(report.rows[0].reminderResult).toBe('failed');
+    expect(report.rows[0].reminderError).toContain('the next run sends it');
+    expect(report.rows[0].reminderError).not.toContain('someone@example.com');
+    expect(report.remindersFailed).toBe(1);
+    // Nothing went out, so nothing is left on the subscription ...
+    expect(subs[0].metadata[PRICE_REMINDER_FOR_KEY]).toBeUndefined();
+    expect(subs[0].metadata[PRICE_REMINDER_SENT_KEY]).toBeUndefined();
+    expect(subs[0].metadata[PRICE_REMINDER_RESEND_ID_KEY]).toBeUndefined();
+    expect(report.rows[0].decision).toMatchObject({ action: 'skip', reason: 'no follow-up sent for the 2027-01-20 renewal' });
+
+    // ... and the next run sends it and, the day after, moves.
+    const next = fakeMail();
+    const tomorrow = await runPriceMigration(options(stripe, next.send, '2027-01-08'));
+    expect(next.sent).toHaveLength(1);
+    expect(tomorrow.rows[0].reminderResult).toBe('sent');
+    const later = await runPriceMigration(options(stripe, next.send, '2027-01-09'));
+    expect(later.moved).toBe(1);
+    expect(next.send).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith('sub_1AAAAAAAAAAAAAa', expect.objectContaining({ items: expect.anything() }));
+  });
+
+  it('a refusal that a retry cannot fix (a rejected address) is tried once', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-20')];
+    const { stripe } = fakeStripe(subs);
+    const invalid: SendReminder = vi.fn(async () => {
+      throw new ReminderNotSentError('Invalid `to` field', false);
+    });
+    const report = await runPriceMigration(options(stripe, invalid, '2027-01-03'));
+    expect(invalid).toHaveBeenCalledTimes(1);
+    expect(report.rows[0].reminderResult).toBe('failed');
+    expect(subs[0].metadata[PRICE_REMINDER_FOR_KEY]).toBeUndefined();
+  });
+
+  it('a rate limit followed by a success is a sent follow-up', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-20')];
+    const { stripe } = fakeStripe(subs);
+    const send = vi.fn<SendReminder>(async () => 'em_after_retry');
+    send.mockRejectedValueOnce(new ReminderNotSentError('Too many requests', true));
+    const report = await runPriceMigration(options(stripe, send, '2027-01-03'));
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(report.rows[0].reminderResult).toBe('sent');
+    expect(subs[0].metadata[PRICE_REMINDER_RESEND_ID_KEY]).toBe('em_after_retry');
+  });
+
+  it('one try without an answer is enough to keep the stamp, even when the later tries were refused', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-20')];
+    const { stripe } = fakeStripe(subs);
+    const send = vi.fn<SendReminder>(async () => {
+      throw new ReminderNotSentError('Too many requests', true);
+    });
+    send.mockRejectedValueOnce(new Error('the request never resolved'));
+    const report = await runPriceMigration(options(stripe, send, '2027-01-07'));
+    expect(send).toHaveBeenCalledTimes(3);
+    // The first try may have gone out: not sent again, not moved, the owner checks.
+    expect(subs[0].metadata[PRICE_REMINDER_RESEND_ID_KEY]).toBe(REMINDER_PENDING_ID);
+    expect(report.rows[0].reminderError).toContain('check Resend');
+    expect(report.rows[0].decision.action).toBe('needs-owner');
+  });
+
+  it('a refused send whose stamp cannot be cleared says which keys to delete', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-20')];
+    const { stripe, update } = fakeStripe(subs);
+    const realUpdate = update.getMockImplementation()!;
+    update.mockImplementationOnce(realUpdate).mockRejectedValueOnce(new Error('stripe down'));
+    const refused: SendReminder = vi.fn(async () => {
+      throw new ReminderNotSentError('Invalid `to` field', false);
+    });
+    const report = await runPriceMigration(options(stripe, refused, '2027-01-07'));
+    expect(report.rows[0].reminderError).toContain('could not be cleared');
+    expect(report.rows[0].reminderError).toContain(PRICE_REMINDER_FOR_KEY);
+    expect(report.rows[0].decision.action).toBe('needs-owner');
+  });
+
+  it('spaces every call to the email provider, reads and sends alike', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-20'), sub('sub_1BBBBBBBBBBBBBb', '2027-01-26')];
+    const { stripe } = fakeStripe(subs);
+    const calls: number[] = [];
+    const delivery: DeliveryCheck = async () => {
+      calls.push(Date.now());
+      return 'delivered';
+    };
+    const send: SendReminder = async () => {
+      calls.push(Date.now());
+      return 'em_paced';
+    };
+    await runPriceMigration(options(stripe, send, '2027-01-03', { delivery, deliveryPauseMs: 25 }));
+    expect(calls).toHaveLength(4); // read, send, read, send
+    for (let i = 1; i < calls.length; i += 1) expect(calls[i] - calls[i - 1]).toBeGreaterThanOrEqual(24);
   });
 
   it('sends nothing when the pending stamp cannot be written', async () => {

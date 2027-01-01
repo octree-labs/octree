@@ -10,9 +10,11 @@ import { PRICE_MIGRATED_KEY } from '@/lib/subscription/price-migration';
  * PRICE_INCREASE_REFUND_DAYS of the first charge at that price gets the
  * unused part of that period back, pro rata.
  *
- * Nothing here moves money. POST /api/cancel-subscription uses it to tell
- * the owner (ops email) what to refund by hand in Stripe, and to tell the
- * subscriber that the refund is coming.
+ * Nothing here moves money. The Stripe webhook uses it to tell the owner
+ * (ops email) what to refund by hand in Stripe, whichever way the
+ * subscription was cancelled, and POST /api/cancel-subscription to tell the
+ * subscriber that the refund is coming
+ * (lib/subscription/price-increase-refund-alert.ts).
  */
 
 export { PRICE_INCREASE_REFUND_DAYS };
@@ -106,7 +108,8 @@ export function priceIncreaseRefundAlert(subscriptionId: string, refund: PriceIn
   return {
     subject: `Octree refund due: ${amount} to sub …${suffix} (cancelled within ${PRICE_INCREASE_REFUND_DAYS} days of a price increase)`,
     html: [
-      `<p>A subscriber moved to the new price cancelled within ${PRICE_INCREASE_REFUND_DAYS} days of the first charge at it. The Refund Policy promises the unused part of that period back. Issue it by hand in Stripe, within 5 business days.</p>`,
+      `<p>A subscriber moved to the new price cancelled within ${PRICE_INCREASE_REFUND_DAYS} days of the first charge at it. The Refund Policy promises the unused part of that period back. Issue it by hand in Stripe, within 5 business days: open the subscription, open that payment, and refund ${amount} of it.</p>`,
+      '<p>A subscriber who cancelled in the app was told they keep Pro until the period ends, so leave the subscription to end by itself. If you already refunded this while cancelling the subscription in Stripe, there is nothing more to do.</p>',
       '<ul>',
       `<li>Subscription: …${suffix}</li>`,
       `<li>Charge: ${formatMoney(refund.amountCents, refund.currency)} on ${day(refund.chargedAt)}</li>`,

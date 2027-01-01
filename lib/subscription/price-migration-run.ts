@@ -2,13 +2,14 @@ import type Stripe from 'stripe';
 
 import { REFUND_POLICY_PATH, TERMS_URL } from '@/data/constants';
 import { getBusinessDetails, type BusinessDetails } from '@/lib/business-details';
-import { FROM_ADDRESS, replyToAddress, replyToAddressForDisplay } from '@/lib/email/addresses';
+import { FROM_ADDRESS, providerEmailForDisplay, replyToAddress } from '@/lib/email/addresses';
 import { resendDeliveryChecker, type DeliveryState } from '@/lib/email/delivery-status';
 import { priceChangeReminderEmail, type LifecycleEmailContent } from '@/lib/email/lifecycle';
 import { getAppUrl } from '@/lib/email/unsubscribe';
 import { formatUsd } from '@/lib/regional-pricing';
 import { getOrCreatePrice, type PriceClient } from '@/lib/stripe-prices';
 import {
+  BILLING_TIME_ZONE_LABEL,
   PRICE_CHANGE_ACK_KEY,
   PRICE_MIGRATED_KEY,
   PRICE_NOTICE_RESEND_ID_KEY,
@@ -17,6 +18,7 @@ import {
   PRICE_REMINDER_RESEND_ID_KEY,
   PRICE_REMINDER_SENT_KEY,
   REMINDER_PENDING_ID,
+  billingDay,
   billingPeriodLabel,
   isoDate,
   migrateDecision,
@@ -56,6 +58,14 @@ import {
  * The follow-up stamp is written before the email is sent, with the id
  * `pending`, and the id after: if the process dies in between, the renewal
  * is neither followed up twice nor moved (the owner sees it as needs-owner).
+ * A send is tried up to three times on one idempotency key. When the
+ * provider refused every try outright (a rate limit, a validation error),
+ * nothing went out, so the stamp is cleared and the next run sends it; when
+ * any try ended without an answer, the email may have gone out, and the
+ * stamp stays `pending` for the owner to check.
+ *
+ * Every call to the email provider (delivery reads and sends) goes through
+ * one gate that spaces them, so a run stays under its rate limit.
  */
 
 /** The slice of the Stripe client the pass needs; faked in tests. */
@@ -66,7 +76,23 @@ export type MigrationStripe = PriceClient & {
   };
 };
 
+/**
+ * Sends a follow-up and returns the provider's message id. Throws
+ * `ReminderNotSentError` when the provider refused it outright, and any
+ * other error when it cannot tell whether the email went out.
+ */
 export type SendReminder = (to: string, content: LifecycleEmailContent, idempotencyKey: string) => Promise<string | null>;
+
+/** The provider answered and refused: nothing was sent. `retryable` for a rate limit. */
+export class ReminderNotSentError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean
+  ) {
+    super(message);
+    this.name = 'ReminderNotSentError';
+  }
+}
 export type DeliveryCheck = (id: string | null | undefined) => Promise<DeliveryState>;
 
 export interface MigrationRow {
@@ -121,8 +147,10 @@ export interface RunPriceMigrationOptions {
   delivery?: DeliveryCheck;
   /** Sends a follow-up and returns the provider's message id; the default sends with Resend. */
   sendReminder?: SendReminder;
-  /** Pause between Resend reads (its API is rate limited); tests pass 0. */
+  /** Least time between two calls to the email provider, reads and sends (its API is rate limited); tests pass 0. */
   deliveryPauseMs?: number;
+  /** Waits before the second and third try of a send that failed; tests pass zeros. */
+  sendRetryDelaysMs?: number[];
   appUrl?: string;
   /**
    * Which steps run; both by default (the cron). scripts/price-change-notify.ts
@@ -172,12 +200,13 @@ export function reminderEmailFor(input: {
     newPrice: formatUsd(input.newAmountCents),
     period: input.period,
     renewalDate: longDate(input.renewalDate),
+    timeZoneLabel: BILLING_TIME_ZONE_LABEL,
     noticeDate: longDate(input.noticeDate),
     billingUrl: `${appUrl}/settings`,
     plansUrl: `${appUrl}/buy`,
     refundPolicyUrl: `${appUrl}${REFUND_POLICY_PATH}`,
     termsUrl: TERMS_URL,
-    replyTo: replyToAddressForDisplay(),
+    providerEmail: providerEmailForDisplay(),
     provider: input.business,
   });
 }
@@ -190,7 +219,16 @@ export const sendReminderWithResend: SendReminder = async (to, content, idempote
     { from: FROM_ADDRESS, replyTo: replyToAddress(), to, subject: content.subject, html: content.html, text: content.text },
     { idempotencyKey }
   );
-  if (error) throw new Error(error.message);
+  if (error) {
+    // A 4xx is an answer: the email was refused and did not go out. Except
+    // 409, a repeat of an idempotency key whose first request may still be
+    // sending. No status (the request never resolved) or a 5xx is no answer.
+    const status = error.statusCode;
+    if (typeof status === 'number' && status >= 400 && status < 500 && status !== 409) {
+      throw new ReminderNotSentError(error.message, status === 429);
+    }
+    throw new Error(error.message);
+  }
   return data?.id ?? null;
 };
 
@@ -210,15 +248,22 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
   const business = options.business === undefined ? getBusinessDetails() : options.business;
   const sendReminder = options.sendReminder ?? sendReminderWithResend;
   const pauseMs = options.deliveryPauseMs ?? 600;
+  const sendRetryDelaysMs = options.sendRetryDelaysMs ?? [1500, 4000];
   const remindStep = options.steps?.remind ?? true;
   const moveStep = options.steps?.move ?? true;
 
   const subs = await listActiveSubscriptions(stripe);
   let check: DeliveryCheck | null = options.delivery ?? null;
-  let reads = 0;
+  // One gate for every call to the email provider, reads and sends alike.
+  let lastProviderCall = 0;
+  const pace = async () => {
+    const wait = lastProviderCall + pauseMs - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastProviderCall = Date.now();
+  };
   const readDelivery = async (id: string | null | undefined): Promise<DeliveryState> => {
     check ??= await resendDeliveryChecker();
-    if (reads++ > 0 && pauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pauseMs));
+    await pace();
     try {
       return await check(id);
     } catch {
@@ -273,13 +318,13 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
         reminder = { ...reminder, action: 'needs-owner', reason: email ? 'follow-up could not be built' : 'no customer email' };
         row.reminder = reminder;
       } else {
-        const stamp = { [PRICE_REMINDER_SENT_KEY]: today, [PRICE_REMINDER_FOR_KEY]: reminder.renewalDate };
+        const stamp = { [PRICE_REMINDER_SENT_KEY]: billingDay(now), [PRICE_REMINDER_FOR_KEY]: reminder.renewalDate };
         if (!apply) {
           // A dry run decides the move as if the follow-up had gone out.
           Object.assign(sub.metadata, stamp, { [PRICE_REMINDER_RESEND_ID_KEY]: 'dry-run' });
         } else {
           const result = await sendOneReminder({
-            stripe, sub, email, stamp, sendReminder,
+            stripe, sub, email, stamp, sendReminder, pace, retryDelaysMs: sendRetryDelaysMs,
             content: reminderEmailFor({
               currentCents: item.price.unit_amount,
               currency: item.price.currency,
@@ -353,6 +398,8 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
   };
 }
 
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /**
  * Stamp (`pending`), send, record the id. The stamp goes first so a crash or
  * a failed write can never lead to a second follow-up for the renewal; the
@@ -365,8 +412,10 @@ async function sendOneReminder(input: {
   stamp: Record<string, string>;
   content: LifecycleEmailContent;
   sendReminder: SendReminder;
+  pace: () => Promise<void>;
+  retryDelaysMs: number[];
 }): Promise<{ result: 'sent' | 'failed' | 'sent_unrecorded'; error?: string }> {
-  const { stripe, sub, email, stamp, content, sendReminder } = input;
+  const { stripe, sub, email, stamp, content, sendReminder, pace, retryDelaysMs } = input;
   const pending = { ...stamp, [PRICE_REMINDER_RESEND_ID_KEY]: REMINDER_PENDING_ID };
   try {
     await stripe.subscriptions.update(sub.id, { metadata: pending });
@@ -375,24 +424,55 @@ async function sendOneReminder(input: {
   }
   Object.assign(sub.metadata, pending);
 
-  // One retry with the same idempotency key: Resend answers a repeat with
-  // the first send's result instead of sending again.
+  // Every try carries the same idempotency key: the provider answers a
+  // repeat with the first send's result instead of sending again.
   const idempotencyKey = `price-reminder/${sub.id}/${stamp[PRICE_REMINDER_FOR_KEY]}`;
-  let resendId: string | null;
-  try {
-    resendId = await sendReminder(email, content, idempotencyKey).catch(() => sendReminder(email, content, idempotencyKey));
-  } catch (error) {
-    // The stamp stays: a send that errored may still have gone out, and a
-    // second follow-up for the same renewal is worse than none (no
-    // follow-up, no move). The owner checks Resend and either records the
-    // id or deletes the three keys to let tomorrow's run try again.
+  let sent: { id: string | null } | null = null;
+  let lastError: unknown = null;
+  // False once any try ended without the provider's answer.
+  let everyTryRefused = true;
+  for (let attempt = 0; attempt <= retryDelaysMs.length && !sent; attempt += 1) {
+    if (attempt > 0) await sleep(retryDelaysMs[attempt - 1]);
+    await pace();
+    try {
+      sent = { id: await sendReminder(email, content, idempotencyKey) };
+    } catch (error) {
+      lastError = error;
+      if (!(error instanceof ReminderNotSentError)) everyTryRefused = false;
+      else if (!error.retryable) break;
+    }
+  }
+
+  if (!sent) {
+    const keys = `${PRICE_REMINDER_FOR_KEY}/${PRICE_REMINDER_SENT_KEY}/${PRICE_REMINDER_RESEND_ID_KEY}`;
+    if (everyTryRefused) {
+      // Nothing went out. Clear the stamp so the next run sends it.
+      try {
+        await stripe.subscriptions.update(sub.id, {
+          metadata: { [PRICE_REMINDER_SENT_KEY]: '', [PRICE_REMINDER_FOR_KEY]: '', [PRICE_REMINDER_RESEND_ID_KEY]: '' },
+        });
+      } catch (clearError) {
+        return {
+          result: 'failed',
+          error: `not sent, the provider refused it (${errorText(lastError)}), and the stamp could not be cleared (${errorText(clearError)}): delete the ${keys} keys to let the next run send it`,
+        };
+      }
+      delete sub.metadata[PRICE_REMINDER_SENT_KEY];
+      delete sub.metadata[PRICE_REMINDER_FOR_KEY];
+      delete sub.metadata[PRICE_REMINDER_RESEND_ID_KEY];
+      return { result: 'failed', error: `not sent, the provider refused it (${errorText(lastError)}); the next run sends it` };
+    }
+    // The stamp stays: a send that ended without an answer may still have
+    // gone out, and a second follow-up for the same renewal is worse than
+    // none (no follow-up, no move). The owner checks Resend and either
+    // records the id or deletes the three keys to let the next run try again.
     return {
       result: 'failed',
-      error: `send failed (${errorText(error)}); stamp left as ${REMINDER_PENDING_ID}: check Resend, then set ${PRICE_REMINDER_RESEND_ID_KEY} or delete the ${PRICE_REMINDER_FOR_KEY}/${PRICE_REMINDER_SENT_KEY}/${PRICE_REMINDER_RESEND_ID_KEY} keys`,
+      error: `send failed (${errorText(lastError)}); stamp left as ${REMINDER_PENDING_ID}: check Resend, then set ${PRICE_REMINDER_RESEND_ID_KEY} or delete the ${keys} keys`,
     };
   }
 
-  const id = resendId || 'no-id';
+  const id = sent.id || 'no-id';
   try {
     await stripe.subscriptions.update(sub.id, { metadata: { [PRICE_REMINDER_RESEND_ID_KEY]: id } });
   } catch (error) {

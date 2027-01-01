@@ -57,7 +57,7 @@ describe('priceChangeReminderEmail', () => {
     plansUrl: 'https://app.example.com/buy',
     refundPolicyUrl: 'https://app.example.com/refund-policy',
     termsUrl: 'https://www.example.com/terms',
-    replyTo: 'owner@example.com',
+    providerEmail: 'support@example.com',
     provider: { legalName: 'Example Legal Name Inc.', postalAddress: '1 Example Street, Example City', phone: '+1 555 0100' },
   };
   const email = priceChangeReminderEmail(input);
@@ -86,7 +86,7 @@ describe('priceChangeReminderEmail', () => {
       /\$29\.97 USD per month, charged in advance to the card on file on each renewal date, starting January 15, 2027/,
       /Any time from Billing; you keep access to the end of the period you paid for/,
       /As in the Refund Policy, plus the 14-day refund above/,
-      'Example Legal Name Inc.', '1 Example Street, Example City', '+1 555 0100', 'owner@example.com',
+      'Example Legal Name Inc.', '1 Example Street, Example City', '+1 555 0100', 'support@example.com',
       /Nothing else in your agreement changes\./,
       // Closing.
       /Reply to this email and it reaches me, the founder, directly/,
@@ -112,6 +112,15 @@ describe('priceChangeReminderEmail', () => {
     expect(email.text).not.toMatch(/unsubscribe/i);
     expect(email.text).toContain('no opt-out link');
     expect(email.text).not.toMatch(/statute|regulation|§|General Business Law|Consumer Protection Act|pursuant/i);
+  });
+
+  it('names the time zone once, next to the renewal date, when given one', () => {
+    const zoned = priceChangeReminderEmail({ ...input, timeZoneLabel: 'Eastern Time' });
+    expect(zoned.text).toContain('January 15, 2027 (Eastern Time)');
+    expect(zoned.html).toContain('January 15, 2027 (Eastern Time)');
+    expect(zoned.text.match(/Eastern Time/g)).toHaveLength(1);
+    expect(zoned.subject).toBe('Reminder: your Octree Pro price changes on January 15, 2027');
+    expect(email.text).not.toContain('Eastern Time');
   });
 
   it('leaves the phone out when none is configured', () => {

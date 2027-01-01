@@ -36,6 +36,7 @@ import { sendCheckoutRecoveryEmail, sendPaymentFailedEmail } from '@/lib/lifecyc
 import { describeAbandonedCheckout, introOfferReturnPath } from '@/lib/lifecycle/billing-recovery';
 import type { LifecycleSendDeps } from '@/lib/lifecycle/send';
 import { effectiveSubscriptionStatus, isProStatus, subscriptionPeriodIso } from '@/lib/stripe-subscription';
+import { alertPriceIncreaseRefund } from '@/lib/subscription/price-increase-refund-alert';
 import {
   monthlyResetDateFor,
   startsNewBillingPeriod,
@@ -257,6 +258,17 @@ export async function POST(request: Request) {
         const subscription = event.data.object as Stripe.Subscription;
         const userId = subscription.metadata?.user_id;
         const customerId = subscription.customer as string;
+
+        // A subscriber moved to an increased price who cancels within 14
+        // days of the first charge at it is owed the unused part of that
+        // period (Refund Policy, "Price increases"). The owner is told from
+        // here because the webhook sees every way a subscription can be
+        // cancelled: the app's dialog, Stripe's billing portal, and the
+        // dashboard. It does nothing for a subscription that was never
+        // moved, tells the owner once, and never throws.
+        if (event.type !== 'customer.subscription.created') {
+          await alertPriceIncreaseRefund(stripe, subscription);
+        }
 
         // Another app's subscription, or one with no user to update (a
         // comped subscription created by hand has empty metadata). Answer

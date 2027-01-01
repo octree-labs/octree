@@ -18,7 +18,13 @@ export function replyToAddress(): string | undefined {
   return process.env.EMAIL_REPLY_TO || process.env.OPS_ALERT_EMAIL || undefined;
 }
 
-/** The address a reply reaches, as shown to a customer: the reply-to, else the From address. */
-export function replyToAddressForDisplay(): string {
-  return replyToAddress() ?? SUPPORT_EMAIL;
+/**
+ * The provider's address as printed in a customer email: EMAIL_REPLY_TO when
+ * it is set for customers to write to, else the public support address (the
+ * one on the Terms and the Refund Policy). Never OPS_ALERT_EMAIL: that is
+ * where replies are delivered, but it is the owner's inbox for alerts, not
+ * an address to print.
+ */
+export function providerEmailForDisplay(): string {
+  return process.env.EMAIL_REPLY_TO || SUPPORT_EMAIL;
 }

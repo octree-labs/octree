@@ -10,6 +10,7 @@ import {
   PRICE_REMINDER_SENT_KEY,
   REMINDER_PENDING_ID,
   addDays,
+  billingDay,
   businessDaysBetween,
   isBusinessDay,
   isInReminderWindow,
@@ -45,7 +46,7 @@ const reminderFor = (renewal: string, sentAt: string, id = 'em_1') => ({
 const configured = { businessConfigured: true };
 
 describe('business-day arithmetic', () => {
-  it('knows the weekend (UTC)', () => {
+  it('knows the weekend', () => {
     expect(isBusinessDay('2027-01-08')).toBe(true); // Friday
     expect(isBusinessDay('2027-01-09')).toBe(false); // Saturday
     expect(isBusinessDay('2027-01-10')).toBe(false); // Sunday
@@ -85,6 +86,51 @@ describe('business-day arithmetic', () => {
     itemShape.items.data[0] = { ...itemShape.items.data[0], current_period_start: at('2026-12-15'), current_period_end: at('2027-01-15') };
     expect(renewalDate(itemShape)).toBe('2027-01-15');
     expect(renewalDate(sub(null))).toBeNull();
+  });
+});
+
+describe('dates are read in the billing time zone (Eastern)', () => {
+  const atMoment = (iso: string) => Date.parse(iso) / 1000;
+
+  it('an evening renewal in North America is named by its local day, not the UTC day after', () => {
+    // 8:15 pm Eastern on January 15 is already January 16 in UTC.
+    expect(billingDay(new Date('2027-01-16T01:15:00Z'))).toBe('2027-01-15');
+    expect(renewalDate(sub(null, {}, { current_period_end: atMoment('2027-01-16T01:15:00Z') }))).toBe('2027-01-15');
+    // In summer the zone is four hours behind UTC, not five.
+    expect(billingDay(new Date('2027-07-16T03:30:00Z'))).toBe('2027-07-15');
+    expect(billingDay(new Date('2027-07-16T04:30:00Z'))).toBe('2027-07-16');
+    expect(billingDay(new Date('2027-01-15T15:15:00Z'))).toBe('2027-01-15');
+  });
+
+  it('the window follows the local day: that renewal is followed up by January 7, not January 8', () => {
+    const evening = sub(null, {}, { current_period_end: atMoment('2027-01-16T01:15:00Z') });
+    expect(reminderDecision(evening, day('2027-01-07'), configured)).toMatchObject({ action: 'remind', renewalDate: '2027-01-15' });
+    expect(reminderDecision(evening, day('2027-01-08'), configured)).toMatchObject({ action: 'too-late' });
+  });
+
+  it('today is the local day too: a run late in the Eastern evening still belongs to that day', () => {
+    // 9 pm Eastern on January 7 (02:00 UTC on the 8th): the last day of the window, not the day after.
+    expect(reminderDecision(sub('2027-01-15'), new Date('2027-01-08T02:00:00Z'), configured).action).toBe('remind');
+    // And a follow-up stamped that local day does not move until the next local day.
+    const stamped = sub('2027-01-15', reminderFor('2027-01-15', '2027-01-07'));
+    expect(migrateDecision(stamped, new Date('2027-01-08T02:00:00Z'))).toMatchObject({ action: 'skip', reason: expect.stringContaining('sent today') });
+    expect(migrateDecision(stamped, new Date('2027-01-08T15:15:00Z')).action).toBe('migrate');
+  });
+});
+
+describe('a first notice covers renewals from 30 to 90 days after it', () => {
+  // Notified on 2026-12-08: covers renewals from 2027-01-07 to 2027-03-08.
+  it('the last covered day is followed up and moved as usual', () => {
+    expect(reminderDecision(sub('2027-03-08'), day('2027-02-20'), configured)).toMatchObject({ action: 'remind', renewalDate: '2027-03-08' });
+    expect(migrateDecision(sub('2027-03-08', reminderFor('2027-03-08', '2027-02-20')), day('2027-02-21')).action).toBe('migrate');
+  });
+
+  it('a renewal after that needs a new notice: no follow-up, no move, and the owner is told how', () => {
+    const late = sub('2027-03-09');
+    expect(reminderDecision(late, day('2027-02-20'), configured)).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('more than 90 days') });
+    const decision = migrateDecision(sub('2027-03-09', reminderFor('2027-03-09', '2027-02-20')), day('2027-02-21'));
+    expect(decision).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('send a new notice first') });
+    expect(decision.reason).toContain(PRICE_NOTICE_SENT_KEY);
   });
 });
 

@@ -720,6 +720,8 @@ export interface PriceChangeReminderInput {
   period: string;
   /** The renewal the new price starts from, e.g. "January 15, 2027". */
   renewalDate: string;
+  /** The zone that date is read in, e.g. "Eastern Time"; named once, next to the date. */
+  timeZoneLabel?: string;
   /** When the first notice went out, e.g. "December 8, 2026". */
   noticeDate: string;
   billingUrl: string;
@@ -727,8 +729,8 @@ export interface PriceChangeReminderInput {
   plansUrl: string;
   refundPolicyUrl: string;
   termsUrl: string;
-  /** The address replies reach. */
-  replyTo: string;
+  /** The provider's email address, as printed in the agreement block. */
+  providerEmail: string;
   /** Who provides the service (lib/business-details.ts). */
   provider: { legalName: string; postalAddress: string; phone?: string | null };
 }
@@ -744,7 +746,7 @@ export interface PriceChangeReminderInput {
  */
 export function priceChangeReminderEmail(input: PriceChangeReminderInput): LifecycleEmailContent {
   const { currentPrice, newPrice, period, renewalDate, noticeDate, billingUrl, provider } = input;
-  const providerLines = [provider.legalName, provider.postalAddress, ...(provider.phone ? [`Phone ${provider.phone}`] : []), input.replyTo];
+  const providerLines = [provider.legalName, provider.postalAddress, ...(provider.phone ? [`Phone ${provider.phone}`] : []), input.providerEmail];
   return renderLifecycleEmail({
     template: 'price_change_reminder',
     subject: `Reminder: your Octree Pro price changes on ${renewalDate}`,
@@ -755,7 +757,7 @@ export function priceChangeReminderEmail(input: PriceChangeReminderInput): Lifec
     blocks: [
       p(`Hi, Basil here. This is a reminder of the price change I first wrote to you about on ${noticeDate}.`),
       facts([
-        ['Your plan renews on', renewalDate],
+        ['Your plan renews on', input.timeZoneLabel ? `${renewalDate} (${input.timeZoneLabel})` : renewalDate],
         ['Price from that renewal', `${newPrice} per ${period} (US dollars), plus tax where it applies`],
         ['Price until then', `${currentPrice} per ${period}`],
       ]),

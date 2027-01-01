@@ -560,7 +560,7 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
                   ? `You keep Pro until ${formatDate(result.periodEnd)}. Your projects stay after that too.`
                   : 'You keep Pro until the end of the current period. Your projects stay after that too.'}
                 {result?.refund
-                  ? ` You cancelled within 14 days of the first charge at the new price, so the unused part of this period, ${formatMoney(result.refund.amountCents, result.refund.currency)}, will be refunded to your card within 5 business days.`
+                  ? ` You cancelled within 14 days of the first charge at the new price, so the unused part of this period, ${formatMoney(result.refund.amountCents, result.refund.currency)}, will be refunded to your original payment method within 5 business days.`
                   : ''}
               </DialogDescription>
             </DialogHeader>

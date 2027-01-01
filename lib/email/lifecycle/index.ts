@@ -710,3 +710,85 @@ export function priceChangeNoticeEmail(input: PriceChangeNoticeInput): Lifecycle
       'You received this because you have an active Octree Pro subscription. It is a notice about your billing, not marketing, so it has no opt-out link.',
   });
 }
+
+export interface PriceChangeReminderInput {
+  /** What the subscriber pays until the renewal, e.g. "$9.99". */
+  currentPrice: string;
+  /** What the renewal and every one after it costs, e.g. "$29.97". */
+  newPrice: string;
+  /** "month", "year", "4 months". */
+  period: string;
+  /** The renewal the new price starts from, e.g. "January 15, 2027". */
+  renewalDate: string;
+  /** When the first notice went out, e.g. "December 8, 2026". */
+  noticeDate: string;
+  billingUrl: string;
+  /** The plans page (what Octree Pro includes). */
+  plansUrl: string;
+  refundPolicyUrl: string;
+  termsUrl: string;
+  /** The address replies reach. */
+  replyTo: string;
+  /** Who provides the service (lib/business-details.ts). */
+  provider: { legalName: string; postalAddress: string; phone?: string | null };
+}
+
+/**
+ * The follow-up to the price-change notice, sent by the daily price-change
+ * pass (lib/subscription/price-migration-run.ts) inside the window before
+ * the subscriber's own first renewal at the new price. It restates the
+ * agreement as it will read after the change, says outright what happens if
+ * they do nothing, and how to say no. An account notice about billing: it
+ * goes out regardless of the marketing opt-out and carries no unsubscribe
+ * link.
+ */
+export function priceChangeReminderEmail(input: PriceChangeReminderInput): LifecycleEmailContent {
+  const { currentPrice, newPrice, period, renewalDate, noticeDate, billingUrl, provider } = input;
+  const providerLines = [provider.legalName, provider.postalAddress, ...(provider.phone ? [`Phone ${provider.phone}`] : []), input.replyTo];
+  return renderLifecycleEmail({
+    template: 'price_change_reminder',
+    subject: `Reminder: your Octree Pro price changes on ${renewalDate}`,
+    preheader: `Your plan renews on ${renewalDate} at ${newPrice} per ${period}. Cancel before then and you are not charged the new price.`,
+    eyebrow: 'Billing',
+    headline: `Your Octree Pro price changes on ${renewalDate}`,
+    subheadline: `Renewals are ${newPrice} per ${period} from that date, instead of ${currentPrice}.`,
+    blocks: [
+      p(`Hi, Basil here. This is a reminder of the price change I first wrote to you about on ${noticeDate}.`),
+      facts([
+        ['Your plan renews on', renewalDate],
+        ['Price from that renewal', `${newPrice} per ${period} (US dollars), plus tax where it applies`],
+        ['Price until then', `${currentPrice} per ${period}`],
+      ]),
+      p(
+        `If you do nothing, your plan renews on ${renewalDate}, the card on file is charged ${newPrice}, and it renews at that price every ${period} until you cancel.`
+      ),
+      p(
+        `If you would rather not pay the new price, cancel before ${renewalDate}: use the Manage billing button below, or just reply to this email and I will cancel it for you. It costs nothing, and you keep Pro until the end of the ${period} you have already paid for.`
+      ),
+      p(
+        `Changed your mind after the renewal? If you cancel within 14 days of the first charge at the new price, I refund the unused part of that ${period}.`
+      ),
+      p('Your agreement after the change:'),
+      facts([
+        ['Service', 'Octree Pro: the online LaTeX editor with AI edits, PDF and ZIP export, and Generate'],
+        ['Price and payment', `${newPrice} USD per ${period}, charged in advance to the card on file on each renewal date, starting ${renewalDate}`],
+        ['Cancellation', 'Any time from Billing; you keep access to the end of the period you paid for'],
+        ['Refunds', 'As in the Refund Policy, plus the 14-day refund above'],
+        ['Provider', providerLines.join(', ')],
+      ]),
+      join(
+        'What Pro includes: ',
+        link('the plans page', input.plansUrl),
+        '. ',
+        link('Refund Policy', input.refundPolicyUrl),
+        '. ',
+        link('Terms of Service', input.termsUrl),
+        '. Nothing else in your agreement changes.'
+      ),
+      p('Questions? Reply to this email and it reaches me, the founder, directly.'),
+    ],
+    cta: { label: 'Manage billing', href: billingUrl },
+    footerReason:
+      'You received this because you have an active Octree Pro subscription. It is a notice about your billing, not marketing, so it has no opt-out link.',
+  });
+}

@@ -6,9 +6,13 @@
  * Lists every active Stripe subscription and decides per subscription:
  *
  *   migrate      active, not cancelling, USD Octree Pro price below the new
- *                list price, notice recorded 30+ days ago
+ *                list price, notice recorded 30+ days ago, next renewal 30+
+ *                days after the notice, and a follow-up naming that renewal
+ *                sent inside its window (lib/subscription/price-migration.ts)
  *   skip         not active, cancels at period end, already moved, notice
- *                period not over yet, or not an Octree Pro plan
+ *                period not over yet, renewal before the notice period ends,
+ *                no in-window follow-up for the next renewal yet, or not an
+ *                Octree Pro plan
  *   needs-owner  no notice recorded (run price-change:notify first), non-USD
  *                legacy price, or more than one item. Never touched.
  *
@@ -23,10 +27,14 @@
  *   npm run price-change:migrate              # dry run
  *   npm run price-change:migrate -- --apply   # move the eligible subscriptions
  *
- * The same pass runs daily from app/api/cron/price-change-migrate, so this
- * script is for checking or for running it by hand.
+ * This script runs only the move; it never sends the follow-up (that is
+ * `npm run price-change:notify -- --remind`). The daily cron
+ * (app/api/cron/price-change-migrate) runs both, so this script is for
+ * checking or for running the move by hand.
  *
- * Environment (from .env.local like the app): STRIPE_SECRET_KEY. Output
+ * Environment (from .env.local like the app): STRIPE_SECRET_KEY, and
+ * RESEND_API_KEY to check delivery (without it, delivery shows as
+ * unreadable and does not block). Output
  * prints only the last six characters of subscription ids.
  */
 // First on purpose: lib/stripe-config.ts picks live or test ids when it loads (scripts/load-env.ts).
@@ -48,7 +56,7 @@ async function main() {
   const stripe = new Stripe(stripeKey);
   const mode = stripeKey.includes('_live_') ? 'live' : 'test';
 
-  const report = await runPriceMigration({ stripe, apply });
+  const report = await runPriceMigration({ stripe, apply, steps: { remind: false, move: true } });
   console.log(`${apply ? 'APPLY' : 'Dry run'}: moving existing subscribers to the current list prices (Stripe ${mode} mode, ${report.date})\n`);
   console.log(migrationTable(report));
   console.log(`\nSummary: ${migrationSummary(report)}`);

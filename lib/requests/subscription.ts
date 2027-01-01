@@ -210,7 +210,13 @@ export function cancelSubscription(
   comment?: string,
   extra: { missingFeature?: string; saveOfferShown?: boolean } = {}
 ) {
-  return postSubscriptionAction<SubscriptionActionResult & { alreadyCanceled: boolean }>(
+  return postSubscriptionAction<
+    SubscriptionActionResult & {
+      alreadyCanceled: boolean;
+      /** Set when cancelling within 14 days of the first charge at an increased price: the unused part is refunded. */
+      priceIncreaseRefund?: { amountCents: number; currency: string } | null;
+    }
+  >(
     '/api/cancel-subscription',
     { feedback, comment, ...extra },
     'Failed to cancel subscription'

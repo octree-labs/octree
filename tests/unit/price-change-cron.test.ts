@@ -23,8 +23,12 @@ describe('GET /api/cron/price-change-migrate', () => {
     process.env = { ...ENV };
   });
   const auth = { headers: { Authorization: 'Bearer cron-secret' } };
-  const report = (over: Partial<{ moved: number; failed: number; apply: boolean }>) => ({
-    date: '2027-01-07', apply: true, rows: [], counts: { notify: 0, migrate: 0, skip: 11, 'needs-owner': 0 }, moved: 0, failed: 0, ...over,
+  const report = (over: Record<string, unknown>) => ({
+    date: '2027-01-07', apply: true, rows: [],
+    counts: { notify: 0, migrate: 0, skip: 11, 'needs-owner': 0 },
+    reminderCounts: { remind: 0, sent: 0, wait: 0, 'too-late': 0, blocked: 0, 'needs-owner': 0, none: 11 },
+    moved: 0, failed: 0, remindersSent: 0, remindersFailed: 0, bounced: 0, businessConfigured: true,
+    ...over,
   });
 
   it('requires the cron secret', async () => {
@@ -47,12 +51,36 @@ describe('GET /api/cron/price-change-migrate', () => {
     routeMocks.run.mockResolvedValue(report({ moved: 7 }));
     await GET(new Request('https://x/api/cron/price-change-migrate', auth));
     expect(routeMocks.ops).toHaveBeenCalledWith(expect.objectContaining({ subject: expect.stringContaining('7 moved') }));
+    expect(routeMocks.run).toHaveBeenCalledWith(expect.not.objectContaining({ steps: expect.anything() }));
 
     routeMocks.ops.mockClear();
     routeMocks.run.mockResolvedValue(report({ moved: 7, apply: false }));
     await GET(new Request('https://x/api/cron/price-change-migrate?dry=1', auth));
     expect(routeMocks.run).toHaveBeenLastCalledWith(expect.objectContaining({ apply: false }));
     expect(routeMocks.ops).not.toHaveBeenCalled();
+  });
+
+  it('emails the owner when follow-ups were sent, deferred, blocked or bounced', async () => {
+    const { GET } = await import('@/app/api/cron/price-change-migrate/route');
+    const cases = [
+      report({ remindersSent: 5 }),
+      report({ reminderCounts: { ...report({}).reminderCounts, 'too-late': 1 } }),
+      report({ reminderCounts: { ...report({}).reminderCounts, blocked: 5 }, businessConfigured: false }),
+      report({ bounced: 1, counts: { ...report({}).counts, 'needs-owner': 1 } }),
+    ];
+    for (const r of cases) {
+      routeMocks.ops.mockClear();
+      routeMocks.run.mockResolvedValue(r);
+      await GET(new Request('https://x/api/cron/price-change-migrate', auth));
+      expect(routeMocks.ops).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('answers 500 when a follow-up failed to send', async () => {
+    const { GET } = await import('@/app/api/cron/price-change-migrate/route');
+    routeMocks.run.mockResolvedValue(report({ remindersFailed: 1 }));
+    expect((await GET(new Request('https://x/api/cron/price-change-migrate', auth))).status).toBe(500);
+    expect(routeMocks.ops).toHaveBeenCalled();
   });
 
   it('answers 500 (so Vercel flags the run) when a move failed', async () => {

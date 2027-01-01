@@ -208,4 +208,33 @@ describe('CancelDialog for a paid subscription (unchanged)', () => {
     expect(cancelSubscription).not.toHaveBeenCalled();
     expect(screen.queryByText('Trial cancelled')).toBeNull();
   });
+  it('says the unused part will be refunded when the cancel falls within 14 days of a price increase', async () => {
+    vi.mocked(cancelSubscription).mockResolvedValue({
+      subscription: { current_period_end: TRIAL_END },
+      priceIncreaseRefund: { amountCents: 2417, currency: 'usd' },
+    } as any);
+    open();
+
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Continue to cancel' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to cancel' }));
+    fireEvent.click(screen.getByLabelText("It's too expensive"));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel subscription' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'No thanks, cancel' }));
+
+    expect(await screen.findByText('Renewal turned off')).toBeTruthy();
+    expect(screen.getByText(/the unused part of this period, .*24\.17, will be refunded to your card within 5 business days/)).toBeTruthy();
+  });
+
+  it('says nothing about a refund otherwise', async () => {
+    open();
+
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Continue to cancel' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to cancel' }));
+    fireEvent.click(screen.getByLabelText("It's too expensive"));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel subscription' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'No thanks, cancel' }));
+
+    expect(await screen.findByText('Renewal turned off')).toBeTruthy();
+    expect(screen.queryByText(/refunded/)).toBeNull();
+  });
 });

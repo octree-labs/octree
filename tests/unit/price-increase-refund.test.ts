@@ -40,6 +40,17 @@ describe('priceIncreaseRefund', () => {
     expect(priceIncreaseRefund({ metadata: moved, invoices, now: new Date('2027-01-16T10:00:00Z') })?.amountCents).toBe(2997);
   });
 
+  it('counts the 14 days in calendar days: the whole fourteenth day after the charge is inside, wherever the subscriber lives', () => {
+    // Charged 2027-01-15 10:00 UTC. The fourteenth day after is January 29.
+    const owed = (iso: string) => priceIncreaseRefund({ metadata: moved, invoices: [invoice()], now: new Date(iso) });
+    // Later in the day than the charge was, on day 14: still inside.
+    expect(owed('2027-01-29T18:00:00Z')).toMatchObject({ unusedDays: 16, refundCents: Math.round((2997 * 16) / 31) });
+    // For a subscriber in UTC+14 the charge fell on January 16, so their day 14 ends at 2027-01-30 10:00 UTC.
+    expect(owed('2027-01-30T09:59:59Z')).not.toBeNull();
+    expect(owed('2027-01-30T10:00:00Z')).toBeNull();
+    expect(owed('2027-02-02T00:00:00Z')).toBeNull();
+  });
+
   it('falls back to the subscription period when the invoice line has none', () => {
     const refund = priceIncreaseRefund({
       metadata: moved,

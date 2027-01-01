@@ -678,14 +678,20 @@ describe('POST /api/cancel-subscription: the refund after a price increase', () 
     expect(mocks.subscriptionsUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it('on day 14 still counts; after that, no refund', async () => {
+  it('counts through the end of the fourteenth day after the charge; after that, no refund', async () => {
     vi.setSystemTime(new Date('2027-01-29T10:00:00Z'));
     signedInWith(moved());
     const inside = await (await cancel(post({ feedback: 'unused' }))).json();
     expect(inside.priceIncreaseRefund).toMatchObject({ amountCents: Math.round((2997 * 17) / 31) });
 
+    // Later on day 14 than the hour of the charge: still inside.
+    vi.setSystemTime(new Date('2027-01-29T22:00:00Z'));
+    signedInWith(moved());
+    const lastDay = await (await cancel(post({ feedback: 'unused' }))).json();
+    expect(lastDay.priceIncreaseRefund).toMatchObject({ amountCents: Math.round((2997 * 16) / 31) });
+
     mocks.sendOpsEmail.mockClear();
-    vi.setSystemTime(new Date('2027-01-29T10:00:01Z'));
+    vi.setSystemTime(new Date('2027-01-30T10:00:00Z'));
     signedInWith(moved());
     const res = await cancel(post({ feedback: 'unused' }));
     expect(res.status).toBe(200);

@@ -74,16 +74,88 @@ describe('alertPriceIncreaseRefund', () => {
     expect(html).toContain('refund $24.17 of it');
     expect(html).toContain('keep Pro until the period ends');
     expect(`${subject}${html}`).not.toContain('sub_1ABCDEFGHIJK9x8y7z');
-    expect(update).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', { metadata: { [PRICE_REFUND_ALERTED_KEY]: '2027-01-20' } });
+    // Stamped with the moment the owner was told, which is after the cancellation it answers.
+    expect(update).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', { metadata: { [PRICE_REFUND_ALERTED_KEY]: '2027-01-20T12:00:05.000Z' } });
   });
 
   it('does not tell the owner twice: the stamp it wrote comes back on the next update', async () => {
     const { stripe, list, update, sendOpsEmail } = fakes();
-    const stamped = moved({ metadata: { octree_price_migrated_at: '2027-01-07', [PRICE_REFUND_ALERTED_KEY]: '2027-01-20' } });
+    const stamped = moved({ metadata: { octree_price_migrated_at: '2027-01-07', [PRICE_REFUND_ALERTED_KEY]: '2027-01-20T12:00:05.000Z' } });
     await expect(alertPriceIncreaseRefund(stripe, stamped, { sendOpsEmail, now })).resolves.toBe('already');
+    // Also when the subscription finally ends: Stripe keeps the moment of the request in canceled_at.
+    await expect(alertPriceIncreaseRefund(stripe, { ...stamped, status: 'canceled' }, { sendOpsEmail, now: new Date('2027-02-15T10:00:03Z') })).resolves.toBe('already');
     expect(list).not.toHaveBeenCalled();
     expect(sendOpsEmail).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
+  });
+
+  it('tells the owner again when the subscription is cancelled a second time on the same day', async () => {
+    // Cancelled at 12:00 (owner told at 12:00:05), set to renew again, cancelled again at 18:30.
+    const { stripe, update, sendOpsEmail } = fakes();
+    const again = moved({
+      canceled_at: at('2027-01-20T18:30:00Z'),
+      metadata: { octree_price_migrated_at: '2027-01-07', [PRICE_REFUND_ALERTED_KEY]: '2027-01-20T12:00:05.000Z' },
+    });
+    await expect(alertPriceIncreaseRefund(stripe, again, { sendOpsEmail, now: new Date('2027-01-20T18:30:04Z') })).resolves.toBe('sent');
+    expect(sendOpsEmail.mock.calls[0][0].html).toContain('earlier cancellation of this subscription on 2027-01-20');
+    expect(update).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', { metadata: { [PRICE_REFUND_ALERTED_KEY]: '2027-01-20T18:30:04.000Z' } });
+  });
+
+  it('never stamps earlier than the cancellation it answers, so a slow clock cannot cause a second alert', async () => {
+    // This server's clock reads two seconds before Stripe's cancellation time.
+    const { stripe, update, sendOpsEmail } = fakes();
+    const slow = new Date('2027-01-20T11:59:58Z');
+    await expect(alertPriceIncreaseRefund(stripe, moved(), { sendOpsEmail, now: slow })).resolves.toBe('sent');
+    expect(update).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', { metadata: { [PRICE_REFUND_ALERTED_KEY]: '2027-01-20T12:00:00.000Z' } });
+    const stamped = moved({ metadata: { octree_price_migrated_at: '2027-01-07', [PRICE_REFUND_ALERTED_KEY]: '2027-01-20T12:00:00.000Z' } });
+    await expect(alertPriceIncreaseRefund(stripe, stamped, { sendOpsEmail, now: slow })).resolves.toBe('already');
+    expect(sendOpsEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('copies the alert to the customer-reply inbox when one is configured', async () => {
+    const before = process.env.EMAIL_REPLY_TO;
+    process.env.EMAIL_REPLY_TO = ' replies@inbox.example ';
+    try {
+      const { stripe, sendOpsEmail } = fakes();
+      await alertPriceIncreaseRefund(stripe, moved(), { sendOpsEmail, now });
+      expect(sendOpsEmail.mock.calls[0][0].alsoTo).toBe('replies@inbox.example');
+    } finally {
+      if (before === undefined) delete process.env.EMAIL_REPLY_TO;
+      else process.env.EMAIL_REPLY_TO = before;
+    }
+    const { stripe, sendOpsEmail } = fakes();
+    await alertPriceIncreaseRefund(stripe, moved(), { sendOpsEmail, now });
+    expect(sendOpsEmail.mock.calls[0][0].alsoTo ?? null).toBeNull();
+  });
+
+  it('reads an older stamp, a bare date, by day: cancelled again on a later day means told again', async () => {
+    // Cancelled on 2027-01-20 (owner told, stamped), renewal turned back on, cancelled again on 2027-01-25.
+    const { stripe, update, sendOpsEmail } = fakes();
+    const again = moved({
+      canceled_at: at('2027-01-25T12:00:00Z'),
+      metadata: { octree_price_migrated_at: '2027-01-07', [PRICE_REFUND_ALERTED_KEY]: '2027-01-20' },
+    });
+    const later = new Date('2027-01-25T12:00:05Z');
+    await expect(alertPriceIncreaseRefund(stripe, again, { sendOpsEmail, now: later })).resolves.toBe('sent');
+    const { subject, html } = sendOpsEmail.mock.calls[0][0];
+    // 20 whole days left of 31, of $29.97.
+    expect(subject).toContain('$19.34');
+    expect(html).toContain('earlier cancellation of this subscription on 2027-01-20');
+    expect(update).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', { metadata: { [PRICE_REFUND_ALERTED_KEY]: '2027-01-25T12:00:05.000Z' } });
+
+    // The stamp it wrote now covers this cancellation.
+    const stamped = moved({
+      canceled_at: at('2027-01-25T12:00:00Z'),
+      metadata: { octree_price_migrated_at: '2027-01-07', [PRICE_REFUND_ALERTED_KEY]: '2027-01-25' },
+    });
+    await expect(alertPriceIncreaseRefund(stripe, stamped, { sendOpsEmail, now: later })).resolves.toBe('already');
+    expect(sendOpsEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('a first alert does not mention an earlier one', async () => {
+    const { stripe, sendOpsEmail } = fakes();
+    await alertPriceIncreaseRefund(stripe, moved(), { sendOpsEmail, now });
+    expect(sendOpsEmail.mock.calls[0][0].html).not.toContain('earlier cancellation');
   });
 
   it('covers every way of cancelling: at period end, on a date, and cancelled outright', async () => {
@@ -115,10 +187,15 @@ describe('alertPriceIncreaseRefund', () => {
     await expect(alertPriceIncreaseRefund(first.stripe, moved(), { sendOpsEmail: first.sendOpsEmail, now: late })).resolves.toBe('sent');
     expect(first.sendOpsEmail.mock.calls[0][0].subject).toContain('$24.17');
 
-    // Cancelled on day 15: nothing is owed, however soon the event arrives.
+    // Cancelled late on the fourteenth day after the charge (charged January 15 at 10:00): still owed.
+    const lastDay = fakes();
+    const day14 = moved({ canceled_at: at('2027-01-29T22:00:00Z') });
+    await expect(alertPriceIncreaseRefund(lastDay.stripe, day14, { sendOpsEmail: lastDay.sendOpsEmail, now: late })).resolves.toBe('sent');
+
+    // Cancelled once that day has ended everywhere: nothing is owed, however soon the event arrives.
     const second = fakes();
-    const day15 = moved({ canceled_at: at('2027-01-29T10:00:01Z') });
-    await expect(alertPriceIncreaseRefund(second.stripe, day15, { sendOpsEmail: second.sendOpsEmail, now })).resolves.toBe('none');
+    const tooLate = moved({ canceled_at: at('2027-01-30T10:00:00Z') });
+    await expect(alertPriceIncreaseRefund(second.stripe, tooLate, { sendOpsEmail: second.sendOpsEmail, now })).resolves.toBe('none');
     expect(second.sendOpsEmail).not.toHaveBeenCalled();
     expect(second.update).not.toHaveBeenCalled();
   });

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 
 import { stripe } from '@/lib/stripe';
+import { configuredReplyAddress } from '@/lib/email/addresses';
 import { isCronRequestAuthorized } from '@/lib/ops/config';
 import { sendOpsEmail } from '@/lib/ops/alert-email';
 import { migrationNeedsReport, migrationSummary, migrationTable, runPriceMigration } from '@/lib/subscription/price-migration-run';
@@ -26,8 +27,9 @@ function escapeHtml(text: string): string {
  * Idempotent: stamps on each subscription mean one follow-up per renewal
  * and one move. On most days this lists, finds nothing due, and exits
  * without an email. When something was sent, moved, deferred, blocked,
- * bounced or failed, the owner gets the table at OPS_ALERT_EMAIL (ids by
- * their last six characters, no email addresses). `?dry=1` decides both
+ * bounced or failed, the owner gets the table at OPS_ALERT_EMAIL and at
+ * the customer-reply inbox, EMAIL_REPLY_TO (ids by their last six
+ * characters, no email addresses). `?dry=1` decides both
  * steps without sending or writing (and without email).
  */
 export async function GET(request: Request) {
@@ -48,6 +50,8 @@ export async function GET(request: Request) {
       email = await sendOpsEmail({
         subject: `Octree price change: ${report.remindersSent} follow-ups sent, ${report.moved} moved, ${failed} failed (${report.date})`,
         html: `<p>${summary}</p><pre style="font:12px/1.4 ui-monospace,monospace">${escapeHtml(migrationTable(report))}</pre>`,
+        // Also to the customer-reply inbox: nothing checks OPS_ALERT_EMAIL, and a report nobody gets hides a blocked run.
+        alsoTo: configuredReplyAddress(),
       }).catch((emailError) => {
         console.error('[price-change] report email not sent:', emailError);
         return { sent: false as const, reason: emailError instanceof Error ? emailError.message : String(emailError) };
@@ -63,6 +67,7 @@ export async function GET(request: Request) {
       remindersFailed: report.remindersFailed,
       bounced: report.bounced,
       businessConfigured: report.businessConfigured,
+      replyProblem: report.replyProblem,
       counts: report.counts,
       reminderCounts: report.reminderCounts,
       rows: report.rows.map((r) => ({
@@ -85,6 +90,7 @@ export async function GET(request: Request) {
       await sendOpsEmail({
         subject: 'Octree price change: daily pass failed',
         html: `<p>The daily price-change pass (follow-ups and moves) did not complete; it retries tomorrow. Error:</p><pre>${escapeHtml(message)}</pre>`,
+        alsoTo: configuredReplyAddress(),
       }).catch((emailError) => console.error('[price-change] failure email not sent:', emailError));
     }
     return NextResponse.json({ error: message }, { status: 500 });

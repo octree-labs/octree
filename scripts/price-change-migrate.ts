@@ -22,7 +22,11 @@
  * 'none'`, so the change is billed at the next renewal, and records the date
  * on the subscription metadata (`octree_price_migrated_at`). Any discount on
  * the subscription stays. The webhook then updates user_usage as for any
- * `customer.subscription.updated`.
+ * `customer.subscription.updated`. `--apply` also records on the
+ * subscription a first notice or follow-up that Resend reports as bounced
+ * (`octree_price_notice_bounced_id`, `octree_price_reminder_bounced_id`):
+ * Resend holds delivery data for 30 days only, and a recorded bounce keeps
+ * blocking the move after that.
  *
  *   npm run price-change:migrate              # dry run
  *   npm run price-change:migrate -- --apply   # move the eligible subscriptions

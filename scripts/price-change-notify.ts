@@ -34,6 +34,10 @@
  * (optional BUSINESS_PHONE); without them no follow-up is sent, except the
  * preview, which shows placeholders.
  *
+ * Both emails tell the reader to reply, so neither is sent to subscribers
+ * unless EMAIL_REPLY_TO is set and its domain receives mail
+ * (lib/email/reply-address.ts). A preview still goes out, with a warning.
+ *
  * Environment (from .env.local like the app): STRIPE_SECRET_KEY, RESEND_API_KEY,
  * NEXT_PUBLIC_APP_URL (billing link). Output masks email addresses and prints
  * only the last six characters of subscription ids.
@@ -44,6 +48,7 @@ import { parseArgs } from 'util';
 import Stripe from 'stripe';
 
 import { PLACEHOLDER_BUSINESS_DETAILS, getBusinessDetails } from '@/lib/business-details';
+import { checkReplyAddress } from '@/lib/email/reply-address';
 import { priceChangeNoticeEmail, type LifecycleEmailContent } from '@/lib/email/lifecycle';
 import { getAppUrl } from '@/lib/email/unsubscribe';
 import { formatUsd } from '@/lib/regional-pricing';
@@ -142,6 +147,7 @@ async function main() {
   if (values.remind && values.preview) {
     // Touches nothing but the one address: no Stripe key needed.
     const today = isoDate(new Date());
+    const reply = await checkReplyAddress();
     const email = reminderEmailFor({
       currentCents: 999,
       currency: 'usd',
@@ -150,9 +156,11 @@ async function main() {
       renewalDate: isoDate(priceChangeEffectiveDate(new Date(), 14)),
       noticeDate: isoDate(priceChangeEffectiveDate(new Date(), -16)),
       business: getBusinessDetails() ?? PLACEHOLDER_BUSINESS_DETAILS,
+      replyAddress: reply.ok ? reply.address : '[EMAIL_REPLY_TO]',
     });
     await sendEmail(values.preview, email, '[preview] ');
     console.log(`Preview follow-up sent to ${maskEmail(values.preview)} (${today}). Nothing in Stripe was touched.`);
+    if (!reply.ok) console.log(`Reply address: ${reply.problem}. The real follow-up will not be sent until that is fixed.`);
     if (!getBusinessDetails()) console.log('Business details are not configured: the preview shows placeholders, and the real follow-up will not be sent until they are.');
     return;
   }
@@ -163,6 +171,8 @@ async function main() {
   const billingUrl = `${getAppUrl()}/settings`;
 
   if (values.remind) {
+    // Before anything is stamped in Stripe: a follow-up cannot be sent without the key.
+    if (apply) requireEnv('RESEND_API_KEY');
     const report = await runPriceMigration({ stripe, apply, steps: { remind: true, move: false } });
     console.log(`${apply ? 'APPLY' : 'Dry run'}: price-change follow-ups (Stripe ${mode} mode, ${report.date})\n`);
     console.log(migrationTable(report));
@@ -189,6 +199,8 @@ async function main() {
     });
     await sendEmail(values.preview, email, '[preview] ');
     console.log(`Preview sent to ${maskEmail(values.preview)}. Nothing in Stripe was touched.`);
+    const reply = await checkReplyAddress();
+    if (!reply.ok) console.log(`Reply address: ${reply.problem}. The real notice will not be sent until that is fixed.`);
     return;
   }
 
@@ -231,6 +243,12 @@ async function main() {
     return;
   }
   requireEnv('RESEND_API_KEY');
+  // The notice says "Reply to this email and it reaches me": do not send it where a reply cannot.
+  const reply = await checkReplyAddress();
+  if (!reply.ok) {
+    console.error(`\nNot sent: ${reply.problem}. Set EMAIL_REPLY_TO to an inbox that receives mail, then re-run.`);
+    process.exit(1);
+  }
 
   let sent = 0;
   let failed = 0;

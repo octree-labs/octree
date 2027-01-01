@@ -4,8 +4,10 @@ import { describe, it, expect, vi } from 'vitest';
 import { STRIPE_PRICE_IDS } from '@/lib/stripe-config';
 import {
   PRICE_MIGRATED_KEY,
+  PRICE_NOTICE_BOUNCED_KEY,
   PRICE_NOTICE_RESEND_ID_KEY,
   PRICE_NOTICE_SENT_KEY,
+  PRICE_REMINDER_BOUNCED_KEY,
   PRICE_REMINDER_FOR_KEY,
   PRICE_REMINDER_RESEND_ID_KEY,
   PRICE_REMINDER_SENT_KEY,
@@ -19,7 +21,9 @@ import {
   migrationSummary,
   migrationTable,
   redactStripeIds,
+  reminderEmailFor,
   runPriceMigration,
+  sendReminderWithResend,
   type DeliveryCheck,
   type MigrationStripe,
   type SendReminder,
@@ -29,6 +33,7 @@ import type { DeliveryState } from '@/lib/email/delivery-status';
 const legacyMonthly = { id: STRIPE_PRICE_IDS.proAnnual, unit_amount: 999, currency: 'usd', recurring: { interval: 'month', interval_count: 1 } };
 const newMonthly = { id: 'price_new_monthly', unit_amount: 2997, currency: 'usd', recurring: { interval: 'month', interval_count: 1 } };
 const business = { legalName: 'Example Legal Name', postalAddress: '1 Example Street', phone: null };
+const replyAddress = { ok: true as const, address: 'founder@replies.example' };
 const at = (day: string) => Date.parse(`${day}T10:00:00Z`) / 1000;
 const run15 = (day: string) => new Date(`${day}T15:15:00Z`);
 
@@ -89,7 +94,7 @@ const priceFor = vi.fn(async () => newMonthly.id);
 const delivered: DeliveryCheck = async () => 'delivered';
 
 function options(stripe: MigrationStripe, send: SendReminder, day: string, extra: Record<string, unknown> = {}) {
-  return { stripe, apply: true, now: run15(day), priceFor, business, sendReminder: send, delivery: delivered, deliveryPauseMs: 0, sendRetryDelaysMs: [0, 0], appUrl: 'https://app.example.com', ...extra };
+  return { stripe, apply: true, now: run15(day), priceFor, business, replyAddress, sendReminder: send, delivery: delivered, deliveryPauseMs: 0, sendRetryDelaysMs: [0, 0], appUrl: 'https://app.example.com', ...extra };
 }
 
 const stamped = (renewal: string, sentAt: string, id = 'em_r') => ({
@@ -280,6 +285,24 @@ describe('runPriceMigration: the follow-up', () => {
     expect(subs[0].metadata[PRICE_REMINDER_FOR_KEY]).toBeUndefined();
   });
 
+  it('without an email key nothing is sent and no stamp is left behind: the next run sends it', async () => {
+    vi.stubEnv('RESEND_API_KEY', '');
+    try {
+      await expect(sendReminderWithResend('someone@example.com', { subject: 's', html: 'h', text: 't' }, 'key')).rejects.toBeInstanceOf(ReminderNotSentError);
+
+      const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-20')];
+      const { stripe } = fakeStripe(subs);
+      const report = await runPriceMigration(options(stripe, sendReminderWithResend, '2027-01-07'));
+      expect(report.rows[0].reminderResult).toBe('failed');
+      expect(report.rows[0].reminderError).toContain('RESEND_API_KEY is not set');
+      expect(report.rows[0].reminderError).toContain('the next run sends it');
+      expect(subs[0].metadata[PRICE_REMINDER_FOR_KEY]).toBeUndefined();
+      expect(subs[0].metadata[PRICE_REMINDER_RESEND_ID_KEY]).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('a rate limit followed by a success is a sent follow-up', async () => {
     const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-20')];
     const { stripe } = fakeStripe(subs);
@@ -376,6 +399,39 @@ describe('runPriceMigration: the follow-up', () => {
     expect(migrationNeedsReport(report)).toBe(true);
   });
 
+  it('blocks every follow-up, and so every move, while a reply to it could not be delivered', async () => {
+    const { stripe, update } = fakeStripe([sub('sub_1AAAAAAAAAAAAAa', '2027-01-15'), sub('sub_1BBBBBBBBBBBBBb', '2027-01-20')]);
+    const { send } = fakeMail();
+    const problem = 'replies cannot be delivered: replies.example publishes no mail servers (EMAIL_REPLY_TO)';
+    const report = await runPriceMigration(options(stripe, send, '2027-01-07', { replyAddress: { ok: false, problem } }));
+    expect(report.rows.map((r) => r.reminder.action)).toEqual(['blocked', 'blocked']);
+    expect(report.rows[0].reminder.reason).toBe(problem);
+    expect(report.counts.migrate).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(report.replyProblem).toBe(problem);
+    expect(migrationSummary(report)).toContain(`${problem}: no follow-up is sent and nobody is moved`);
+    expect(migrationNeedsReport(report)).toBe(true);
+
+    // Once it is fixed, both follow-ups go out, and the report says nothing about replies.
+    const next = await runPriceMigration(options(stripe, send, '2027-01-07'));
+    expect(next.remindersSent).toBe(2);
+    expect(next.replyProblem).toBeNull();
+    expect(migrationSummary(next)).not.toContain('EMAIL_REPLY_TO');
+  });
+
+  it('prints the checked reply address as the provider\'s, and tells a December recipient their reply was lost', () => {
+    const base = { currentCents: 999, currency: 'usd', newAmountCents: 2997, period: 'month', renewalDate: '2027-01-15', business, replyAddress: 'founder@replies.example', appUrl: 'https://app.example.com' };
+    const december = reminderEmailFor({ ...base, noticeDate: '2026-12-08' });
+    expect(december.text).toContain('founder@replies.example');
+    expect(december.text).toContain('If you replied to that email and did not hear back, your reply did not reach me');
+    expect(december.html).toContain('Replies to this email do reach me.');
+    // A first notice sent once replies were checked: nothing to apologise for.
+    const later = reminderEmailFor({ ...base, renewalDate: '2027-03-15', noticeDate: '2027-02-01' });
+    expect(later.text).toContain('founder@replies.example');
+    expect(later.text).not.toContain('did not reach me');
+  });
+
   it('reports a subscription without a customer email to the owner and does not move it', async () => {
     const { stripe, update } = fakeStripe([sub('sub_1AAAAAAAAAAAAAa', '2027-01-15', {}, { customer: 'cus_unexpanded' })]);
     const { send } = fakeMail();
@@ -405,7 +461,9 @@ describe('runPriceMigration: delivery', () => {
     const { send } = fakeMail();
     const report = await runPriceMigration(options(stripe, send, '2027-01-07', { delivery: states('bounced', 'delivered') }));
     expect(send).not.toHaveBeenCalled();
-    expect(update).not.toHaveBeenCalled();
+    // One write: the bounce is recorded. No follow-up stamp, no move.
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith('sub_1AAAAAAAAAAAAAa', { metadata: { [PRICE_NOTICE_BOUNCED_KEY]: 'em_notice_sub_1AAAAAAAAAAAAAa' } });
     expect(report.rows[0].reminder.action).toBe('needs-owner');
     expect(report.rows[0].decision.action).toBe('needs-owner');
     expect(report.bounced).toBe(1);
@@ -416,7 +474,9 @@ describe('runPriceMigration: delivery', () => {
     const { stripe, update } = fakeStripe([sub('sub_1AAAAAAAAAAAAAa', '2027-01-15', stamped('2027-01-15', '2027-01-02'))]);
     const { send } = fakeMail();
     const report = await runPriceMigration(options(stripe, send, '2027-01-07', { delivery: states('delivered', 'bounced') }));
-    expect(update).not.toHaveBeenCalled();
+    // One write: the bounce is recorded. No move.
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith('sub_1AAAAAAAAAAAAAa', { metadata: { [PRICE_REMINDER_BOUNCED_KEY]: 'em_r' } });
     expect(send).not.toHaveBeenCalled();
     expect(report.rows[0].decision).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('bounced') });
     expect(report.bounced).toBe(1);
@@ -428,6 +488,54 @@ describe('runPriceMigration: delivery', () => {
     const report = await runPriceMigration(options(stripe, send, '2027-01-07', { delivery: states('unreadable', 'unknown') }));
     expect(report.moved).toBe(1);
     expect(migrationSummary(report)).toContain('delivery not confirmed 1');
+  });
+
+  it('a bounced first notice still blocks once the provider no longer holds the email (it keeps 30 days)', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-15')];
+    const { stripe, update } = fakeStripe(subs);
+    const { send } = fakeMail();
+    await runPriceMigration(options(stripe, send, '2027-01-04', { delivery: states('bounced', 'delivered') }));
+    expect(subs[0].metadata[PRICE_NOTICE_BOUNCED_KEY]).toBe('em_notice_sub_1AAAAAAAAAAAAAa');
+
+    // 30 days after the notice the provider answers "no such message".
+    update.mockClear();
+    const gone = vi.fn(async () => 'unknown' as const);
+    const report = await runPriceMigration(options(stripe, send, '2027-01-08', { delivery: gone }));
+    expect(gone).not.toHaveBeenCalled();
+    expect(report.rows[0].noticeDelivery).toBe('bounced');
+    expect(report.rows[0].reminder).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('bounced') });
+    expect(report.rows[0].decision.action).toBe('needs-owner');
+    expect(send).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(migrationNeedsReport(report)).toBe(true);
+  });
+
+  it('a bounced follow-up still blocks the move once the provider no longer holds it', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-15', stamped('2027-01-15', '2026-12-16'))];
+    const { stripe } = fakeStripe(subs);
+    const { send } = fakeMail();
+    await runPriceMigration(options(stripe, send, '2027-01-07', { delivery: states('delivered', 'bounced') }));
+    const report = await runPriceMigration(options(stripe, send, '2027-01-15', { delivery: async () => 'unknown' }));
+    expect(report.rows[0].reminderDelivery).toBe('bounced');
+    expect(report.rows[0].decision).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('bounced') });
+    expect(report.moved).toBe(0);
+  });
+
+  it('a recorded bounce names one message: a notice sent again starts clean', async () => {
+    const subs = [sub('sub_1AAAAAAAAAAAAAa', '2027-01-15', { [PRICE_NOTICE_BOUNCED_KEY]: 'em_notice_old', ...stamped('2027-01-15', '2027-01-02') })];
+    const { stripe } = fakeStripe(subs);
+    const { send } = fakeMail();
+    const report = await runPriceMigration(options(stripe, send, '2027-01-07'));
+    expect(report.rows[0].noticeDelivery).toBe('delivered');
+    expect(report.moved).toBe(1);
+  });
+
+  it('a dry run reads a bounce but records nothing', async () => {
+    const { stripe, update } = fakeStripe([sub('sub_1AAAAAAAAAAAAAa', '2027-01-15')]);
+    const { send } = fakeMail();
+    const report = await runPriceMigration(options(stripe, send, '2027-01-07', { apply: false, delivery: states('bounced', 'delivered') }));
+    expect(report.rows[0].noticeDelivery).toBe('bounced');
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('a delivery check that throws reads as unknown', async () => {

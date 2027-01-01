@@ -20,6 +20,8 @@ describe('delivery state of a sent email', () => {
     // Never left Resend: treated like a bounce (it did not reach the subscriber).
     expect(deliveryStateFromEvent('failed')).toBe('bounced');
     expect(deliveryStateFromEvent('canceled')).toBe('bounced');
+    // On Resend's suppression list (an earlier bounce or spam complaint): not sent at all.
+    expect(deliveryStateFromEvent('suppressed')).toBe('bounced');
     expect(deliveryStateFromEvent('something_new')).toBe('unknown');
     expect(deliveryStateFromEvent(null)).toBe('unknown');
   });

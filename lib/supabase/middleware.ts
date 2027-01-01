@@ -53,7 +53,10 @@ export async function updateSession(request: NextRequest) {
     !request.nextUrl.pathname.startsWith('/auth') &&
     // "Open in Octree" imports render their own sign-up landing when logged out.
     // Exactly /import and /import/*; nothing else under a shared prefix.
-    !(request.nextUrl.pathname === '/import' || request.nextUrl.pathname.startsWith('/import/'))
+    !(request.nextUrl.pathname === '/import' || request.nextUrl.pathname.startsWith('/import/')) &&
+    // The Refund Policy is a public document: billing emails and the paywall
+    // link to it, and a reader must not need an account to see it.
+    request.nextUrl.pathname !== '/refund-policy'
   ) {
     const url = request.nextUrl.clone();
     url.pathname = '/auth/login';

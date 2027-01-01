@@ -43,7 +43,7 @@ const reminderFor = (renewal: string, sentAt: string, id = 'em_1') => ({
   [PRICE_REMINDER_RESEND_ID_KEY]: id,
 });
 
-const configured = { businessConfigured: true };
+const configured = { businessConfigured: true, replyProblem: null };
 
 describe('business-day arithmetic', () => {
   it('knows the weekend', () => {
@@ -132,6 +132,17 @@ describe('a first notice covers renewals from 30 to 90 days after it', () => {
     expect(decision).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('send a new notice first') });
     expect(decision.reason).toContain(PRICE_NOTICE_SENT_KEY);
   });
+
+  it('a renewal too far off for a new notice to cover it (an annual plan) is left alone until one would', () => {
+    // Renews on 2027-09-01: a new notice covers it from 2027-06-03 (90 days before).
+    const annual = sub('2027-09-01');
+    for (const today of ['2027-01-02', '2027-06-02']) {
+      expect(reminderDecision(annual, day(today), configured)).toMatchObject({ action: 'none', reason: expect.stringContaining('a new notice is due from 2027-06-03') });
+      expect(migrateDecision(annual, day(today))).toMatchObject({ action: 'skip', reason: expect.stringContaining('a new notice is due from 2027-06-03') });
+    }
+    expect(reminderDecision(annual, day('2027-06-03'), configured)).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('send a new notice first') });
+    expect(migrateDecision(annual, day('2027-06-03'))).toMatchObject({ action: 'needs-owner', reason: expect.stringContaining('send a new notice first') });
+  });
 });
 
 describe('reminderDecision', () => {
@@ -163,7 +174,18 @@ describe('reminderDecision', () => {
   });
 
   it('is blocked when the business details are not configured', () => {
-    expect(reminderDecision(sub('2027-01-15'), day('2027-01-02'), { businessConfigured: false })).toMatchObject({ action: 'blocked', reason: 'business details not configured' });
+    expect(reminderDecision(sub('2027-01-15'), day('2027-01-02'), { businessConfigured: false, replyProblem: null })).toMatchObject({ action: 'blocked', reason: 'business details not configured' });
+  });
+
+  it('is blocked while a reply to the email would not reach the provider, and names every blocker', () => {
+    const lost = 'replies cannot be delivered: example.com publishes no mail servers (EMAIL_REPLY_TO)';
+    expect(reminderDecision(sub('2027-01-15'), day('2027-01-02'), { businessConfigured: true, replyProblem: lost })).toMatchObject({ action: 'blocked', reason: lost });
+    expect(reminderDecision(sub('2027-01-15'), day('2027-01-02'), { businessConfigured: false, replyProblem: lost })).toMatchObject({
+      action: 'blocked',
+      reason: `business details not configured; ${lost}`,
+    });
+    // Outside the window nothing is due, so nothing is blocked.
+    expect(reminderDecision(sub('2027-02-20'), day('2027-01-02'), { businessConfigured: true, replyProblem: lost })).toMatchObject({ action: 'wait' });
   });
 
   it('never follows up a bounced first notice', () => {

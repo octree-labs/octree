@@ -1239,9 +1239,21 @@ describe('POST /api/webhooks/stripe', () => {
       expect(alert.subject).toContain('$24.17');
       expect(alert.subject).toContain('9x8y7z');
       expect(`${alert.subject}${alert.html}`).not.toContain('sub_1ABCDEFGHIJK9x8y7z');
-      expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', { metadata: { octree_price_refund_alerted_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) } });
+      // Stamped with the moment the owner was told, to the second: the next cancellation is told again.
+      expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', { metadata: { octree_price_refund_alerted_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/) } });
       // The subscription row is still written.
       expect(mocks.usageUpsert.mock.calls.length + mocks.usageUpdate.mock.calls.length).toBeGreaterThan(0);
+    });
+
+    it('also tells the customer-reply inbox, first, in an email of its own', async () => {
+      vi.stubEnv('EMAIL_REPLY_TO', 'replies@inbox.example');
+      mocks.constructEvent.mockReturnValue(cancelledInPortal());
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      expect(mocks.resendSend.mock.calls.map((call) => call[0].to)).toEqual(['replies@inbox.example', 'owner@example.com']);
+      expect(mocks.resendSend.mock.calls[0][0].subject).toBe(mocks.resendSend.mock.calls[1][0].subject);
     });
 
     it('says nothing on the update its own stamp causes', async () => {

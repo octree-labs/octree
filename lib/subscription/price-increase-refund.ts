@@ -19,6 +19,14 @@ import { PRICE_MIGRATED_KEY } from '@/lib/subscription/price-migration';
 
 export { PRICE_INCREASE_REFUND_DAYS };
 const DAY_SECONDS = 24 * 60 * 60;
+/**
+ * "Within 14 days of the charge" is read in calendar days: a cancellation
+ * counts through the end of the fourteenth day after the day of the charge,
+ * in the subscriber's own time zone, which the app does not know. One more
+ * day of seconds covers that day's end in every zone, so the window never
+ * closes on someone who is still inside it where they live.
+ */
+const REFUND_WINDOW_SECONDS = (PRICE_INCREASE_REFUND_DAYS + 1) * DAY_SECONDS;
 
 export type RefundInvoice = Pick<Stripe.Invoice, 'id' | 'amount_paid' | 'currency' | 'created'> &
   Partial<Pick<Stripe.Invoice, 'billing_reason' | 'status'>> & {
@@ -42,8 +50,8 @@ export interface PriceIncreaseRefund {
 
 /**
  * The refund owed when a subscription is cancelled at `now`, or null:
- * never moved, no paid renewal at the new price yet, or that charge more
- * than PRICE_INCREASE_REFUND_DAYS ago. `invoices` are the subscription's
+ * never moved, no paid renewal at the new price yet, or cancelled after the
+ * fourteenth day following that charge (REFUND_WINDOW_SECONDS). `invoices` are the subscription's
  * paid invoices, any order; `fallbackPeriod` (unix seconds) is used when the
  * invoice line carries no period.
  */
@@ -74,7 +82,7 @@ export function priceIncreaseRefund(input: {
 
   const nowSeconds = Math.floor(input.now.getTime() / 1000);
   const chargedAt = paidAt(first);
-  if (nowSeconds - chargedAt > PRICE_INCREASE_REFUND_DAYS * DAY_SECONDS) return null;
+  if (nowSeconds - chargedAt >= REFUND_WINDOW_SECONDS) return null;
 
   const line = first.lines?.data?.find((l) => l?.period?.start && l?.period?.end)?.period;
   const periodStart = line?.start ?? input.fallbackPeriod?.start ?? null;
@@ -100,8 +108,17 @@ function formatMoney(cents: number, currency: string): string {
   return currency.toLowerCase() === 'usd' ? formatUsd(cents) : `${(cents / 100).toFixed(2)} ${currency.toUpperCase()}`;
 }
 
-/** The owner's alert: ids by their last six characters, no email address. */
-export function priceIncreaseRefundAlert(subscriptionId: string, refund: PriceIncreaseRefund): { subject: string; html: string } {
+/**
+ * The owner's alert: ids by their last six characters, no email address.
+ * `earlierAlertOn` (ISO date) is set when the owner was already told about
+ * an earlier cancellation of the same subscription, which was then set to
+ * renew again and has now been cancelled once more.
+ */
+export function priceIncreaseRefundAlert(
+  subscriptionId: string,
+  refund: PriceIncreaseRefund,
+  earlierAlertOn?: string | null
+): { subject: string; html: string } {
   const day = (seconds: number) => new Date(seconds * 1000).toISOString().slice(0, 10);
   const suffix = subscriptionId.slice(-6);
   const amount = formatMoney(refund.refundCents, refund.currency);
@@ -110,6 +127,11 @@ export function priceIncreaseRefundAlert(subscriptionId: string, refund: PriceIn
     html: [
       `<p>A subscriber moved to the new price cancelled within ${PRICE_INCREASE_REFUND_DAYS} days of the first charge at it. The Refund Policy promises the unused part of that period back. Issue it by hand in Stripe, within 5 business days: open the subscription, open that payment, and refund ${amount} of it.</p>`,
       '<p>A subscriber who cancelled in the app was told they keep Pro until the period ends, so leave the subscription to end by itself. If you already refunded this while cancelling the subscription in Stripe, there is nothing more to do.</p>',
+      ...(earlierAlertOn
+        ? [
+            `<p>You were told about an earlier cancellation of this subscription on ${earlierAlertOn.slice(0, 10)}. It was set to renew again after that and has now been cancelled again, and the subscriber was told again that a refund is coming. Check that payment in Stripe first: if you refunded it then, nothing more is due.</p>`,
+          ]
+        : []),
       '<ul>',
       `<li>Subscription: …${suffix}</li>`,
       `<li>Charge: ${formatMoney(refund.amountCents, refund.currency)} on ${day(refund.chargedAt)}</li>`,

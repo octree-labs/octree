@@ -4,12 +4,18 @@
  * price-change job acts on:
  *
  *   delivered   delivered, opened, clicked, complained (it reached the inbox)
- *   bounced     bounced; also failed and canceled, which mean it never left
+ *   bounced     bounced; also failed, canceled and suppressed (the recipient
+ *               is on Resend's suppression list), which mean it never left
  *   pending     queued, scheduled, sent, delivery_delayed
  *   unknown     no such message, an empty id, a rate limit, or anything else
  *   unreadable  the API key may not read email (Resend keys can be send-only)
  *
  * Only `bounced` blocks anything; the rest are reported.
+ *
+ * Resend holds this state for 30 days (its "Data Retention"); after that a
+ * message reads as `unknown`. The price-change job therefore records a
+ * bounce on the subscription when it reads one
+ * (lib/subscription/price-migration-run.ts).
  */
 
 export type DeliveryState = 'delivered' | 'bounced' | 'pending' | 'unknown' | 'unreadable';
@@ -32,6 +38,7 @@ const BY_EVENT: Record<string, DeliveryState> = {
   bounced: 'bounced',
   failed: 'bounced',
   canceled: 'bounced',
+  suppressed: 'bounced',
   queued: 'pending',
   scheduled: 'pending',
   sent: 'pending',

@@ -2,7 +2,8 @@ import type Stripe from 'stripe';
 
 import { REFUND_POLICY_PATH, TERMS_URL } from '@/data/constants';
 import { getBusinessDetails, type BusinessDetails } from '@/lib/business-details';
-import { FROM_ADDRESS, providerEmailForDisplay, replyToAddress } from '@/lib/email/addresses';
+import { FROM_ADDRESS, replyToAddress } from '@/lib/email/addresses';
+import { checkReplyAddress, type ReplyAddress } from '@/lib/email/reply-address';
 import { resendDeliveryChecker, type DeliveryState } from '@/lib/email/delivery-status';
 import { priceChangeReminderEmail, type LifecycleEmailContent } from '@/lib/email/lifecycle';
 import { getAppUrl } from '@/lib/email/unsubscribe';
@@ -10,10 +11,13 @@ import { formatUsd } from '@/lib/regional-pricing';
 import { getOrCreatePrice, type PriceClient } from '@/lib/stripe-prices';
 import {
   BILLING_TIME_ZONE_LABEL,
+  NOTICE_REPLIES_LOST_BEFORE,
   PRICE_CHANGE_ACK_KEY,
   PRICE_MIGRATED_KEY,
+  PRICE_NOTICE_BOUNCED_KEY,
   PRICE_NOTICE_RESEND_ID_KEY,
   PRICE_NOTICE_SENT_KEY,
+  PRICE_REMINDER_BOUNCED_KEY,
   PRICE_REMINDER_FOR_KEY,
   PRICE_REMINDER_RESEND_ID_KEY,
   PRICE_REMINDER_SENT_KEY,
@@ -41,7 +45,10 @@ import {
  * It lists the active subscriptions and, for each one, in order:
  *
  *   1. delivery  reads from Resend whether the first notice (and a recorded
- *                follow-up) was delivered (lib/email/delivery-status.ts)
+ *                follow-up) was delivered (lib/email/delivery-status.ts),
+ *                and, when applying, records a bounce on the subscription
+ *                (octree_price_{notice,reminder}_bounced_id): Resend holds
+ *                delivery data for 30 days only
  *   2. follow-up decides with `reminderDecision` and, when applying, sends
  *                the follow-up for the next renewal and stamps
  *                octree_price_reminder_{sent_at,for,resend_id}
@@ -132,6 +139,8 @@ export interface MigrationReport {
   bounced: number;
   /** False when BUSINESS_LEGAL_NAME or BUSINESS_POSTAL_ADDRESS is missing. */
   businessConfigured: boolean;
+  /** Why a reply to a follow-up would not reach the provider (lib/email/reply-address.ts); null when it would. */
+  replyProblem: string | null;
 }
 
 export interface RunPriceMigrationOptions {
@@ -143,6 +152,11 @@ export interface RunPriceMigrationOptions {
   priceFor?: (target: PriceChangeTarget, stripe: MigrationStripe) => Promise<string>;
   /** Provider details for the follow-up; the default reads the environment (null = not configured). */
   business?: BusinessDetails | null;
+  /**
+   * Where a reply to the follow-up goes, and whether it can be delivered;
+   * the default reads EMAIL_REPLY_TO and looks up its domain's mail servers.
+   */
+  replyAddress?: ReplyAddress;
   /** Delivery state of a sent email; the default reads Resend. */
   delivery?: DeliveryCheck;
   /** Sends a follow-up and returns the provider's message id; the default sends with Resend. */
@@ -192,6 +206,8 @@ export function reminderEmailFor(input: {
   renewalDate: string;
   noticeDate: string;
   business: BusinessDetails;
+  /** The checked reply address (lib/email/reply-address.ts): printed as the provider's, and where replies go. */
+  replyAddress: string;
   appUrl?: string;
 }): LifecycleEmailContent {
   const appUrl = (input.appUrl ?? getAppUrl()).replace(/\/$/, '');
@@ -206,15 +222,20 @@ export function reminderEmailFor(input: {
     plansUrl: `${appUrl}/buy`,
     refundPolicyUrl: `${appUrl}${REFUND_POLICY_PATH}`,
     termsUrl: TERMS_URL,
-    providerEmail: providerEmailForDisplay(),
+    providerEmail: input.replyAddress,
+    earlierRepliesLost: input.noticeDate.slice(0, 10) < NOTICE_REPLIES_LOST_BEFORE,
     provider: input.business,
   });
 }
 
 /** Sends with the app's Resend client, loaded only when something is sent (it needs RESEND_API_KEY). */
 export const sendReminderWithResend: SendReminder = async (to, content, idempotencyKey) => {
-  if (!process.env.RESEND_API_KEY) throw new Error('RESEND_API_KEY is not set');
+  // No request was made, so nothing went out: a refusal, not an unanswered send
+  // (which would leave the follow-up stamped `pending` for the owner to clear).
+  if (!process.env.RESEND_API_KEY) throw new ReminderNotSentError('RESEND_API_KEY is not set', false);
   const { resend } = await import('@/lib/email/client');
+  // replyToAddress() is EMAIL_REPLY_TO here: the pass sends no follow-up
+  // unless it is set and its domain receives mail (lib/email/reply-address.ts).
   const { data, error } = await resend.emails.send(
     { from: FROM_ADDRESS, replyTo: replyToAddress(), to, subject: content.subject, html: content.html, text: content.text },
     { idempotencyKey }
@@ -246,6 +267,8 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
   const today = isoDate(now);
   const priceFor = options.priceFor ?? ((target, client) => getOrCreatePrice(target.lookupKey, client, target.tier));
   const business = options.business === undefined ? getBusinessDetails() : options.business;
+  const reply = options.replyAddress ?? (await checkReplyAddress());
+  const replyProblem = reply.ok ? null : reply.problem;
   const sendReminder = options.sendReminder ?? sendReminderWithResend;
   const pauseMs = options.deliveryPauseMs ?? 600;
   const sendRetryDelaysMs = options.sendRetryDelaysMs ?? [1500, 4000];
@@ -270,6 +293,24 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
       return 'unknown';
     }
   };
+  // A bounce is recorded on the subscription, by message id, and answered
+  // from there afterwards: the provider holds delivery data for 30 days
+  // only, and a subscription is moved 30 days or more after its first
+  // notice, so a bounce read from the provider alone would stop blocking
+  // just when it matters.
+  const deliveryOf = async (sub: Stripe.Subscription, id: string | null | undefined, bouncedKey: string): Promise<DeliveryState> => {
+    if (id && sub.metadata[bouncedKey] === id) return 'bounced';
+    const state = await readDelivery(id);
+    if (state === 'bounced' && id && apply) {
+      try {
+        await stripe.subscriptions.update(sub.id, { metadata: { [bouncedKey]: id } });
+        sub.metadata[bouncedKey] = id;
+      } catch {
+        // Not recorded this time: the next run reads it again, while the provider still holds it.
+      }
+    }
+    return state;
+  };
 
   const rows: MigrationRow[] = [];
   const bySub = new Map<string, Stripe.Subscription>();
@@ -286,16 +327,16 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
     let noticeDelivery: DeliveryState | null = null;
     let reminderDelivery: DeliveryState | null = null;
     if (isCandidate(sub)) {
-      noticeDelivery = await readDelivery(sub.metadata[PRICE_NOTICE_RESEND_ID_KEY]);
+      noticeDelivery = await deliveryOf(sub, sub.metadata[PRICE_NOTICE_RESEND_ID_KEY], PRICE_NOTICE_BOUNCED_KEY);
       delivery.notice = noticeDelivery;
       const recorded = recordedReminder(sub);
       if (recorded?.renewalDate && recorded.renewalDate === renewal && recorded.resendId && recorded.resendId !== REMINDER_PENDING_ID) {
-        reminderDelivery = await readDelivery(recorded.resendId);
+        reminderDelivery = await deliveryOf(sub, recorded.resendId, PRICE_REMINDER_BOUNCED_KEY);
         delivery.reminder = reminderDelivery;
       }
     }
 
-    let reminder = reminderDecision(sub, now, { delivery, businessConfigured: Boolean(business) });
+    let reminder = reminderDecision(sub, now, { delivery, businessConfigured: Boolean(business), replyProblem });
     const row: MigrationRow = {
       subscriptionId: sub.id,
       suffix: sub.id.slice(-6),
@@ -314,7 +355,7 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
     if (reminder.action === 'remind' && remindStep) {
       const email = customerEmail(sub);
       const target = priceChangeTarget(item?.price);
-      if (!email || !target || !business || !reminder.renewalDate) {
+      if (!email || !target || !business || !reply.ok || !reminder.renewalDate) {
         reminder = { ...reminder, action: 'needs-owner', reason: email ? 'follow-up could not be built' : 'no customer email' };
         row.reminder = reminder;
       } else {
@@ -333,6 +374,7 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
               renewalDate: reminder.renewalDate,
               noticeDate: sub.metadata[PRICE_NOTICE_SENT_KEY],
               business,
+              replyAddress: reply.address,
               appUrl: options.appUrl,
             }),
           });
@@ -395,6 +437,7 @@ export async function runPriceMigration(options: RunPriceMigrationOptions): Prom
     remindersFailed,
     bounced,
     businessConfigured: Boolean(business),
+    replyProblem,
   };
 }
 
@@ -532,6 +575,7 @@ export function migrationSummary(report: MigrationReport): string {
     (report.bounced ? `; bounced ${report.bounced}` : '') +
     (notReadable ? `; delivery not confirmed ${notReadable}` : '') +
     (report.businessConfigured ? '' : '; business details not configured (BUSINESS_LEGAL_NAME, BUSINESS_POSTAL_ADDRESS): no follow-up is sent and nobody is moved') +
+    (report.replyProblem ? `; ${report.replyProblem}: no follow-up is sent and nobody is moved` : '') +
     (report.apply
       ? `; follow-ups sent ${report.remindersSent}, failed ${report.remindersFailed}; moved ${report.moved}, failed ${report.failed}`
       : ' (dry run)')

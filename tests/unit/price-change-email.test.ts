@@ -123,6 +123,18 @@ describe('priceChangeReminderEmail', () => {
     expect(email.text).not.toContain('Eastern Time');
   });
 
+  it('says that replies to the first notice were lost only when told so', () => {
+    expect(`${email.html}${email.text}`).not.toContain('did not reach me');
+    const sorry = priceChangeReminderEmail({ ...input, earlierRepliesLost: true });
+    for (const body of [sorry.html, sorry.text]) {
+      expect(body).toContain('If you replied to that email and did not hear back, your reply did not reach me: its reply address was not working.');
+      expect(body).toContain('I am sorry about that. Replies to this email do reach me.');
+    }
+    // Right after the sentence that names the first notice, before the facts.
+    expect(sorry.text.indexOf('did not reach me')).toBeGreaterThan(sorry.text.indexOf('first wrote to you about'));
+    expect(sorry.text.indexOf('did not reach me')).toBeLessThan(sorry.text.indexOf('Your plan renews on'));
+  });
+
   it('leaves the phone out when none is configured', () => {
     const noPhone = priceChangeReminderEmail({ ...input, provider: { ...input.provider, phone: null } });
     expect(noPhone.text).not.toContain('Phone');

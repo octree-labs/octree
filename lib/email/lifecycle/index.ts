@@ -733,6 +733,12 @@ export interface PriceChangeReminderInput {
   providerEmail: string;
   /** Who provides the service (lib/business-details.ts). */
   provider: { legalName: string; postalAddress: string; phone?: string | null };
+  /**
+   * True when a reply to the first notice could not be delivered
+   * (NOTICE_REPLIES_LOST_BEFORE, lib/subscription/price-migration.ts): the
+   * email then says so, so nobody who wrote back is left waiting.
+   */
+  earlierRepliesLost?: boolean;
 }
 
 /**
@@ -756,6 +762,13 @@ export function priceChangeReminderEmail(input: PriceChangeReminderInput): Lifec
     subheadline: `Renewals are ${newPrice} per ${period} from that date, instead of ${currentPrice}.`,
     blocks: [
       p(`Hi, Basil here. This is a reminder of the price change I first wrote to you about on ${noticeDate}.`),
+      ...(input.earlierRepliesLost
+        ? [
+            p(
+              'If you replied to that email and did not hear back, your reply did not reach me: its reply address was not working. I am sorry about that. Replies to this email do reach me.'
+            ),
+          ]
+        : []),
       facts([
         ['Your plan renews on', input.timeZoneLabel ? `${renewalDate} (${input.timeZoneLabel})` : renewalDate],
         ['Price from that renewal', `${newPrice} per ${period} (US dollars), plus tax where it applies`],

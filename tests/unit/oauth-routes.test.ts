@@ -373,4 +373,21 @@ describe('updateSession (lib/supabase/middleware.ts)', () => {
     expect(dashboard.status).toBe(303);
     vi.doUnmock('@supabase/ssr');
   });
+
+  it('shows the Refund Policy to a signed-out reader (billing emails link to it), and nothing else under that name', async () => {
+    vi.resetModules();
+    vi.doMock('@supabase/ssr', () => ({
+      createServerClient: () => ({ auth: { getUser: async () => ({ data: { user: null } }) } }),
+    }));
+    const { updateSession } = await import('@/lib/supabase/middleware');
+    const { NextRequest } = await import('next/server');
+    expect((await updateSession(new NextRequest(`${ORIGIN}/refund-policy`))).status).toBe(200);
+    expect((await updateSession(new NextRequest(`${ORIGIN}/refund-policy?utm_source=lifecycle`))).status).toBe(200);
+    for (const path of ['/refund-policy/admin', '/refund-policy-internal', '/settings']) {
+      const response = await updateSession(new NextRequest(`${ORIGIN}${path}`));
+      expect(response.status, path).toBe(303);
+      expect(response.headers.get('location'), path).toContain('/auth/login');
+    }
+    vi.doUnmock('@supabase/ssr');
+  });
 });

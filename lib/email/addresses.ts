@@ -1,8 +1,7 @@
-import { SUPPORT_EMAIL } from '@/data/constants';
-
-// useoctree.com is the fully verified Resend domain (DKIM, SPF and
-// receiving). useoctree.online, the previous sender, never completed its
-// receiving record, so replies to anything sent from it bounced.
+// useoctree.com is verified in Resend for sending (DKIM, SPF). Receiving is a
+// separate matter: it depends on the domain's own MX records, which the app
+// does not control, so never assume a reply to the From address is delivered
+// (see replyToAddress below and lib/email/reply-address.ts).
 export const FROM_ADDRESS = 'Basil from Octree <basil@useoctree.com>';
 
 /**
@@ -10,21 +9,18 @@ export const FROM_ADDRESS = 'Basil from Octree <basil@useoctree.com>';
  * ops-alert recipient, so it is the default; EMAIL_REPLY_TO overrides it.
  * Undefined keeps Resend's default (replies go to the From address).
  *
+ * Nothing checks these defaults. An email that tells the reader to reply
+ * (the price-change notice and follow-up) is sent only when EMAIL_REPLY_TO
+ * is set on purpose and its domain receives mail: lib/email/reply-address.ts.
+ *
  * Kept apart from lib/email/client.ts, which builds the Resend client when
- * it loads, so code that only needs the addresses (the price-change
- * follow-up names the reply-to address in its body) does not need a key.
+ * it loads, so code that only needs the addresses does not need a key.
  */
 export function replyToAddress(): string | undefined {
   return process.env.EMAIL_REPLY_TO || process.env.OPS_ALERT_EMAIL || undefined;
 }
 
-/**
- * The provider's address as printed in a customer email: EMAIL_REPLY_TO when
- * it is set for customers to write to, else the public support address (the
- * one on the Terms and the Refund Policy). Never OPS_ALERT_EMAIL: that is
- * where replies are delivered, but it is the owner's inbox for alerts, not
- * an address to print.
- */
-export function providerEmailForDisplay(): string {
-  return process.env.EMAIL_REPLY_TO || SUPPORT_EMAIL;
+/** The inbox set on purpose for customer replies (EMAIL_REPLY_TO), or null. */
+export function configuredReplyAddress(env: NodeJS.ProcessEnv = process.env): string | null {
+  return env.EMAIL_REPLY_TO?.trim() || null;
 }

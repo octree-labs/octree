@@ -98,6 +98,25 @@ export const PRICE_REMINDER_FOR_KEY = 'octree_price_reminder_for';
  */
 export const PRICE_REMINDER_RESEND_ID_KEY = 'octree_price_reminder_resend_id';
 export const REMINDER_PENDING_ID = 'pending';
+/**
+ * The id of a first notice, or of a follow-up, that the email provider
+ * reported as bounced. Kept on the subscription because the provider holds
+ * delivery data for 30 days only, and a subscription is moved
+ * PRICE_NOTICE_DAYS or more after its first notice: read from the provider
+ * alone, a bounce would stop blocking on the day the move becomes possible.
+ * The id ties the record to one message, so a notice or a follow-up sent
+ * again (a new id) starts clean.
+ */
+export const PRICE_NOTICE_BOUNCED_KEY = 'octree_price_notice_bounced_id';
+export const PRICE_REMINDER_BOUNCED_KEY = 'octree_price_reminder_bounced_id';
+/**
+ * First notices sent before this day told the reader to reply with
+ * questions, and a reply could not be delivered: they carried no reply
+ * address, and the sender's domain published no mail servers
+ * (lib/email/reply-address.ts now refuses to send in that state). The
+ * follow-up to such a notice says so.
+ */
+export const NOTICE_REPLIES_LOST_BEFORE = '2027-01-02';
 /** The follow-up goes out no earlier than this many calendar days before the renewal... */
 export const REMINDER_MAX_DAYS = 30;
 /**
@@ -259,6 +278,7 @@ export function recordedReminder(subscription: Pick<SubscriptionLike, 'metadata'
  */
 function renewalGate(
   subscription: SubscriptionLike,
+  now: Date,
   delivery: PriceChangeDelivery,
   noticeDays: number
 ): PriceChangeDecision | { target: PriceChangeTarget; renewal: string; effective: string } {
@@ -284,6 +304,17 @@ function renewalGate(
   }
   const covers = isoDate(priceChangeEffectiveDate(new Date(sentMs), PRICE_NOTICE_MAX_DAYS));
   if (renewal > covers) {
+    // A notice covers a renewal at most PRICE_NOTICE_MAX_DAYS ahead, so a new
+    // one sent before this day would not cover it either. Until then there is
+    // nothing for the owner to do (an annual plan can be months away).
+    const newNoticeFrom = addDays(renewal, -PRICE_NOTICE_MAX_DAYS);
+    if (billingDay(now) < newNoticeFrom) {
+      return {
+        action: 'skip',
+        reason: `renewal ${renewal} is more than ${PRICE_NOTICE_MAX_DAYS} days after the first notice (${sentAt}); a new notice is due from ${newNoticeFrom}`,
+        target,
+      };
+    }
     return {
       action: 'needs-owner',
       reason: `first notice (${sentAt}) is more than ${PRICE_NOTICE_MAX_DAYS} days before the ${renewal} renewal; send a new notice first (clear ${PRICE_NOTICE_SENT_KEY}, then price-change:notify)`,
@@ -308,7 +339,7 @@ export function migrateDecision(
   options: MigrateOptions = {}
 ): PriceChangeDecision {
   const delivery = options.delivery ?? {};
-  const gate = renewalGate(subscription, delivery, options.noticeDays ?? PRICE_NOTICE_DAYS);
+  const gate = renewalGate(subscription, now, delivery, options.noticeDays ?? PRICE_NOTICE_DAYS);
   if ('action' in gate) return gate;
   const { target, renewal, effective } = gate;
   if (isoDate(now) < effective) {
@@ -361,27 +392,35 @@ export interface ReminderOptions {
   delivery?: PriceChangeDelivery;
   /** Whether the provider details the email must carry are configured (lib/business-details.ts). */
   businessConfigured: boolean;
+  /**
+   * Why a reply to the follow-up would not reach the provider
+   * (lib/email/reply-address.ts), or null when it would. The follow-up tells
+   * the subscriber to reply to cancel, so it is not sent while this is set.
+   */
+  replyProblem: string | null;
   noticeDays?: number;
 }
 
 /**
  * Whether to send the follow-up for a subscription's next renewal today:
  *
- *   none        the common rules, or the renewal bills the old price anyway
+ *   none        the common rules, the renewal bills the old price anyway, or it
+ *               is too far off for a new notice to cover it yet
  *   sent        a follow-up for this renewal is already recorded
  *   wait        the window for this renewal has not opened yet
  *   remind      inside the window: send it
  *   too-late    the window has closed: this renewal bills the old price, the
  *               next one gets its own follow-up
- *   blocked     inside the window, but the business details are not configured
- *   needs-owner the first notice bounced or is too old for this renewal,
- *               or no renewal date
+ *   blocked     inside the window, but the business details are not configured,
+ *               or a reply to the email would not reach the provider
+ *   needs-owner the first notice bounced, or is too old for this renewal and
+ *               a new one would cover it, or no renewal date
  *
  * A follow-up for a renewal is sent at most once: any record naming the
  * renewal (even one still `pending`) means `sent`.
  */
 export function reminderDecision(subscription: SubscriptionLike, now: Date, options: ReminderOptions): ReminderDecision {
-  const gate = renewalGate(subscription, options.delivery ?? {}, options.noticeDays ?? PRICE_NOTICE_DAYS);
+  const gate = renewalGate(subscription, now, options.delivery ?? {}, options.noticeDays ?? PRICE_NOTICE_DAYS);
   if ('action' in gate) {
     return { action: gate.action === 'needs-owner' ? 'needs-owner' : 'none', reason: gate.reason, renewalDate: renewalDate(subscription) };
   }
@@ -402,8 +441,9 @@ export function reminderDecision(subscription: SubscriptionLike, now: Date, opti
       renewalDate: renewal,
     };
   }
-  if (!options.businessConfigured) {
-    return { action: 'blocked', reason: 'business details not configured', renewalDate: renewal };
+  const blockers = [options.businessConfigured ? null : 'business details not configured', options.replyProblem].filter(Boolean);
+  if (blockers.length) {
+    return { action: 'blocked', reason: blockers.join('; '), renewalDate: renewal };
   }
   return { action: 'remind', reason: `follow-up for ${renewal}`, renewalDate: renewal };
 }

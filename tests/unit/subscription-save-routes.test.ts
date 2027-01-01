@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 /**
  * The cancel-flow routes: app/api/subscription/{offers,pause,resume,discount}
@@ -19,7 +19,11 @@ const mocks = vi.hoisted(() => ({
   couponsCreate: vi.fn(),
   captureEvent: vi.fn(),
   captureException: vi.fn(),
+  invoicesList: vi.fn(),
+  sendOpsEmail: vi.fn(),
 }));
+
+vi.mock('@/lib/ops/alert-email', () => ({ sendOpsEmail: mocks.sendOpsEmail }));
 
 vi.mock('@/lib/supabase/server', () => ({
   createClient: async () => ({ auth: { getUser: mocks.getUser }, from: vi.fn() }),
@@ -34,6 +38,7 @@ vi.mock('@/lib/stripe', () => ({
     subscriptions: { list: mocks.subscriptionsList, update: mocks.subscriptionsUpdate },
     prices: { list: mocks.pricesList, retrieve: mocks.pricesRetrieve },
     coupons: { retrieve: mocks.couponsRetrieve, create: mocks.couponsCreate },
+    invoices: { list: mocks.invoicesList },
   },
 }));
 
@@ -620,6 +625,101 @@ describe('POST /api/cancel-subscription', () => {
     await expect(res.json()).resolves.toMatchObject({ success: true, alreadyCanceled: true });
     expect(mocks.subscriptionsUpdate).not.toHaveBeenCalled();
     expect(mocks.captureEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/cancel-subscription: the refund after a price increase', () => {
+  const day = (iso: string) => Date.parse(iso) / 1000;
+  const moved = () =>
+    subscription({
+      metadata: { user_id: 'user-1', octree_price_migrated_at: '2027-01-07' },
+      id: 'sub_1ABCDEFGHIJK9x8y7z',
+      current_period_end: day('2027-02-15T10:00:00Z'),
+    });
+  const increasedInvoice = {
+    id: 'in_new',
+    status: 'paid',
+    billing_reason: 'subscription_cycle',
+    amount_paid: 2997,
+    currency: 'usd',
+    created: day('2027-01-15T09:00:00Z'),
+    status_transitions: { paid_at: day('2027-01-15T10:00:00Z') },
+    lines: { data: [{ period: { start: day('2027-01-15T10:00:00Z'), end: day('2027-02-15T10:00:00Z') } }] },
+  };
+  const oldInvoice = { ...increasedInvoice, id: 'in_old', amount_paid: 999, created: day('2026-12-15T09:00:00Z'), status_transitions: { paid_at: day('2026-12-15T10:00:00Z') } };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    mocks.invoicesList.mockResolvedValue({ data: [increasedInvoice, oldInvoice] });
+    mocks.sendOpsEmail.mockResolvedValue({ sent: true, to: 'owner', id: 'em_ops' });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('within 14 days of the first charge at the new price: tells the dialog the pro-rata amount', async () => {
+    vi.setSystemTime(new Date('2027-01-20T12:00:00Z'));
+    signedInWith(moved());
+
+    const res = await cancel(post({ feedback: 'too_expensive' }));
+
+    expect(res.status).toBe(200);
+    expect(mocks.invoicesList).toHaveBeenCalledWith({ subscription: 'sub_1ABCDEFGHIJK9x8y7z', status: 'paid', limit: 10 });
+    // 25 whole days left of 31, of $29.97: $24.17.
+    await expect(res.json()).resolves.toMatchObject({ success: true, priceIncreaseRefund: { amountCents: 2417, currency: 'usd' } });
+  });
+
+  it('leaves telling the owner to the Stripe webhook, which sees every kind of cancellation', async () => {
+    vi.setSystemTime(new Date('2027-01-20T12:00:00Z'));
+    signedInWith(moved());
+    await cancel(post({ feedback: 'too_expensive' }));
+    expect(mocks.sendOpsEmail).not.toHaveBeenCalled();
+    // One write: the cancellation. The alert stamp is the webhook's.
+    expect(mocks.subscriptionsUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('on day 14 still counts; after that, no refund', async () => {
+    vi.setSystemTime(new Date('2027-01-29T10:00:00Z'));
+    signedInWith(moved());
+    const inside = await (await cancel(post({ feedback: 'unused' }))).json();
+    expect(inside.priceIncreaseRefund).toMatchObject({ amountCents: Math.round((2997 * 17) / 31) });
+
+    mocks.sendOpsEmail.mockClear();
+    vi.setSystemTime(new Date('2027-01-29T10:00:01Z'));
+    signedInWith(moved());
+    const res = await cancel(post({ feedback: 'unused' }));
+    expect(res.status).toBe(200);
+    expect((await res.json()).priceIncreaseRefund).toBeNull();
+    expect(mocks.sendOpsEmail).not.toHaveBeenCalled();
+  });
+
+  it('moved but not yet charged at the new price: nothing to refund', async () => {
+    vi.setSystemTime(new Date('2027-01-10T12:00:00Z'));
+    mocks.invoicesList.mockResolvedValue({ data: [oldInvoice] });
+    signedInWith(moved());
+    const res = await cancel(post({ feedback: 'unused' }));
+    expect((await res.json()).priceIncreaseRefund).toBeNull();
+    expect(mocks.sendOpsEmail).not.toHaveBeenCalled();
+  });
+
+  it('never moved: no invoice lookup, no alert', async () => {
+    vi.setSystemTime(new Date('2027-01-20T12:00:00Z'));
+    signedInWith(subscription());
+    const res = await cancel(post({ feedback: 'unused' }));
+    expect(res.status).toBe(200);
+    expect((await res.json()).priceIncreaseRefund).toBeNull();
+    expect(mocks.invoicesList).not.toHaveBeenCalled();
+    expect(mocks.sendOpsEmail).not.toHaveBeenCalled();
+  });
+
+  it('an invoice lookup that fails does not fail the cancellation, and is logged', async () => {
+    vi.setSystemTime(new Date('2027-01-20T12:00:00Z'));
+    mocks.invoicesList.mockRejectedValue(new Error('stripe down'));
+    signedInWith(moved());
+    const res = await cancel(post({ feedback: 'unused' }));
+    expect(res.status).toBe(200);
+    expect((await res.json()).priceIncreaseRefund).toBeNull();
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('could not check'), expect.any(Error));
   });
 });
 

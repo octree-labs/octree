@@ -85,6 +85,8 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
     until?: number | null;
     paidThrough?: number | null;
     periodEnd?: number;
+    /** The unused part of the period refunded after a price increase (POST /api/cancel-subscription). */
+    refund?: { amountCents: number; currency: string } | null;
   } | null>(null);
 
   useEffect(() => {
@@ -157,7 +159,7 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
         ...(feedback === 'missing_features' && missingFeature.trim() ? { missingFeature: missingFeature.trim() } : {}),
         saveOfferShown: saveShown,
       });
-      setResult({ periodEnd: data.subscription.current_period_end });
+      setResult({ periodEnd: data.subscription.current_period_end, refund: data.priceIncreaseRefund ?? null });
       setStep('canceled');
     });
 
@@ -557,6 +559,9 @@ export function CancelDialog({ open, onOpenChange }: CancelDialogProps) {
                 {result?.periodEnd
                   ? `You keep Pro until ${formatDate(result.periodEnd)}. Your projects stay after that too.`
                   : 'You keep Pro until the end of the current period. Your projects stay after that too.'}
+                {result?.refund
+                  ? ` You cancelled within 14 days of the first charge at the new price, so the unused part of this period, ${formatMoney(result.refund.amountCents, result.refund.currency)}, will be refunded to your original payment method within 5 business days.`
+                  : ''}
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>

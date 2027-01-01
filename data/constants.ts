@@ -79,6 +79,12 @@ export const PRO_TRIAL_DAYS = 7;
 export const TERMS_URL = 'https://www.useoctree.com/terms';
 export const PRIVACY_URL = 'https://www.useoctree.com/privacy';
 export const REFUND_POLICY_PATH = '/refund-policy';
+/**
+ * After a price increase, a subscriber who cancels within this many days of
+ * the first charge at the new price gets the unused part of that period back
+ * (Refund Policy, "Price increases"; lib/subscription/price-increase-refund.ts).
+ */
+export const PRICE_INCREASE_REFUND_DAYS = 14;
 
 // Free first export: every account's first PDF/ZIP export is free (recorded
 // as a project_export_unlocks row with source 'free_first', so that project

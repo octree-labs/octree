@@ -1,6 +1,8 @@
 import type Stripe from 'stripe';
 
+import type { DeliveryState } from '@/lib/email/delivery-status';
 import { STRIPE_PRICE_IDS } from '@/lib/stripe-config';
+import { subscriptionPeriod } from '@/lib/stripe-subscription';
 import {
   PRICE_DEFINITIONS,
   PRICE_LOOKUP_KEYS,
@@ -29,6 +31,24 @@ import {
  *               item to the current list price with no proration, so the next
  *               renewal is billed at the new amount
  *
+ * Between the two, a follow-up (the reminder, sent by the daily pass in
+ * lib/subscription/price-migration-run.ts) names the subscriber's own renewal
+ * date. Nobody is charged the new price unless both hold for that charge:
+ *
+ *   (a) the first notice is at least PRICE_NOTICE_DAYS and at most
+ *       PRICE_NOTICE_MAX_DAYS old on the renewal date, and
+ *   (b) a follow-up naming that renewal date went out no more than
+ *       REMINDER_MAX_DAYS calendar days and at least
+ *       REMINDER_MIN_BUSINESS_DAYS business days (Mon-Fri) before it.
+ *
+ * The renewal's calendar date, the day a follow-up goes out and the window
+ * between them are read in BILLING_TIME_ZONE (see `billingDay`).
+ *
+ * A subscription that cannot be reminded in time for a renewal is not moved
+ * for it: that renewal bills the old price and the next cycle gets its own
+ * follow-up. `migrateDecision` is the gate; `reminderDecision` decides the
+ * follow-up.
+ *
  * Everything here is pure: the scripts hand in Stripe subscriptions and get
  * back an action and a reason, the same shape as reconcileDecision
  * (lib/subscription/entitlement.ts). Subscriptions that are cancelling,
@@ -49,6 +69,42 @@ export const PRICE_MIGRATED_KEY = 'octree_price_migrated_at';
 export const PRICE_CHANGE_ACK_KEY = 'octree_price_change_ack';
 /** Days between the notice and the first renewal at the new price. */
 export const PRICE_NOTICE_DAYS = 30;
+/**
+ * A first notice older than this on the renewal date no longer covers that
+ * renewal (a notice of a change is given at least 30 and at most 90 days
+ * before it takes effect): the subscriber gets a new notice first.
+ */
+export const PRICE_NOTICE_MAX_DAYS = 90;
+/**
+ * The zone calendar dates are read in: the provider's own (Ontario), which
+ * is also where the notice rules followed here come from. A UTC date is a
+ * day late for an evening renewal in North America: "renews on the 16th"
+ * for a charge at 8 pm on the 15th.
+ */
+export const BILLING_TIME_ZONE = 'America/Toronto';
+/** How that zone is named to a subscriber, next to the renewal date. */
+export const BILLING_TIME_ZONE_LABEL = 'Eastern Time';
+/** The email provider's id of the first notice. */
+export const PRICE_NOTICE_RESEND_ID_KEY = 'octree_price_notice_resend_id';
+/** ISO date the follow-up went out. */
+export const PRICE_REMINDER_SENT_KEY = 'octree_price_reminder_sent_at';
+/** ISO date of the renewal the follow-up named. */
+export const PRICE_REMINDER_FOR_KEY = 'octree_price_reminder_for';
+/**
+ * The email provider's id of the follow-up. Written as `pending` before the
+ * email is sent and replaced with the id once it is: a follow-up whose id is
+ * still `pending` may or may not have gone out, so it is neither sent again
+ * nor counted as sent (the owner checks it).
+ */
+export const PRICE_REMINDER_RESEND_ID_KEY = 'octree_price_reminder_resend_id';
+export const REMINDER_PENDING_ID = 'pending';
+/** The follow-up goes out no earlier than this many calendar days before the renewal... */
+export const REMINDER_MAX_DAYS = 30;
+/**
+ * ...and at least this many business days before it: five, plus one for a
+ * public holiday, which the Mon-Fri count does not know about.
+ */
+export const REMINDER_MIN_BUSINESS_DAYS = 6;
 
 /** The recurring plans whose list prices changed. */
 const PLAN_BY_LOOKUP_KEY: Partial<Record<PriceLookupKey, RegionalPlan>> = {
@@ -76,8 +132,9 @@ export type PriceLike = Pick<Stripe.Price, 'id'> &
   Partial<Pick<Stripe.Price, 'lookup_key' | 'metadata' | 'currency' | 'unit_amount' | 'recurring'>>;
 
 export type SubscriptionLike = Pick<Stripe.Subscription, 'id' | 'status'> &
-  Partial<Pick<Stripe.Subscription, 'cancel_at_period_end' | 'metadata' | 'currency'>> & {
-    items: { data: Array<{ id: string; price: PriceLike }> };
+  Partial<Pick<Stripe.Subscription, 'cancel_at_period_end' | 'metadata' | 'currency' | 'current_period_end' | 'pause_collection'>> & {
+    /** Newer API versions carry the period on the item (see subscriptionPeriod). */
+    items: { data: Array<{ id: string; price: PriceLike; current_period_end?: number | null; current_period_start?: number | null }> };
   };
 
 /**
@@ -168,26 +225,253 @@ export function priceChangeEffectiveDate(noticeSentAt: Date, noticeDays = PRICE_
   return effective;
 }
 
-/** Whether to move a subscription to the new price today (scripts/price-change-migrate.ts). */
-export function migrateDecision(
+/** What the delivery check found for the two emails; absent means not checked. */
+export interface PriceChangeDelivery {
+  notice?: DeliveryState;
+  reminder?: DeliveryState;
+}
+
+export interface MigrateOptions {
+  delivery?: PriceChangeDelivery;
+  noticeDays?: number;
+}
+
+/** The follow-up recorded on a subscription, if any. */
+export interface RecordedReminder {
+  sentAt: string | null;
+  renewalDate: string | null;
+  resendId: string | null;
+}
+
+export function recordedReminder(subscription: Pick<SubscriptionLike, 'metadata'>): RecordedReminder | null {
+  const metadata = subscription.metadata ?? {};
+  const sentAt = metadata[PRICE_REMINDER_SENT_KEY] || null;
+  const renewalDate = metadata[PRICE_REMINDER_FOR_KEY] || null;
+  const resendId = metadata[PRICE_REMINDER_RESEND_ID_KEY] || null;
+  if (!sentAt && !renewalDate && !resendId) return null;
+  return { sentAt, renewalDate, resendId };
+}
+
+/**
+ * The common gate of the follow-up and the move, after the common rules:
+ * the notice, the renewal date, and whether the renewal is covered by the
+ * first notice at all. `target` and the dates when it passes.
+ */
+function renewalGate(
   subscription: SubscriptionLike,
-  now: Date,
-  noticeDays = PRICE_NOTICE_DAYS
-): PriceChangeDecision {
+  delivery: PriceChangeDelivery,
+  noticeDays: number
+): PriceChangeDecision | { target: PriceChangeTarget; renewal: string; effective: string } {
   const common = commonDecision(subscription);
   if ('action' in common) return common;
-  // A trial is notified (above) but moved only once it is paying.
-  if (subscription.status !== 'active') return { action: 'skip', reason: `status ${subscription.status}`, target: common.target };
+  const { target } = common;
+  // A trial is notified (above) but followed up and moved only once it is paying.
+  if (subscription.status !== 'active') return { action: 'skip', reason: `status ${subscription.status}`, target };
+  if (subscription.pause_collection) return { action: 'skip', reason: 'collection paused', target };
   const sentAt = subscription.metadata?.[PRICE_NOTICE_SENT_KEY];
   const sentMs = sentAt ? Date.parse(sentAt) : NaN;
   if (!Number.isFinite(sentMs)) {
-    return { action: 'needs-owner', reason: 'no notice recorded; run price-change:notify first', target: common.target };
+    return { action: 'needs-owner', reason: 'no notice recorded; run price-change:notify first', target };
   }
-  const effective = priceChangeEffectiveDate(new Date(sentMs), noticeDays);
-  if (now.getTime() < effective.getTime()) {
-    return { action: 'skip', reason: `notice period ends ${isoDate(effective)}`, target: common.target };
+  if (delivery.notice === 'bounced') {
+    return { action: 'needs-owner', reason: `first notice (${sentAt}) bounced`, target };
   }
-  return { action: 'migrate', reason: `to ${formatUsd(common.target.newAmountCents)}`, target: common.target };
+  const renewal = renewalDate(subscription);
+  if (!renewal) return { action: 'needs-owner', reason: 'no renewal date on the subscription', target };
+  const effective = isoDate(priceChangeEffectiveDate(new Date(sentMs), noticeDays));
+  if (renewal < effective) {
+    return { action: 'skip', reason: `renewal ${renewal} is before ${effective}; it bills the old price`, target };
+  }
+  const covers = isoDate(priceChangeEffectiveDate(new Date(sentMs), PRICE_NOTICE_MAX_DAYS));
+  if (renewal > covers) {
+    return {
+      action: 'needs-owner',
+      reason: `first notice (${sentAt}) is more than ${PRICE_NOTICE_MAX_DAYS} days before the ${renewal} renewal; send a new notice first (clear ${PRICE_NOTICE_SENT_KEY}, then price-change:notify)`,
+      target,
+    };
+  }
+  return { target, renewal, effective };
+}
+
+/**
+ * Whether to move a subscription to the new price today (the daily pass and
+ * scripts/price-change-migrate.ts). Only when its next renewal is at least
+ * PRICE_NOTICE_DAYS and at most PRICE_NOTICE_MAX_DAYS after the first
+ * notice, the notice period has passed,
+ * and a follow-up naming that renewal was sent inside its window
+ * (`reminderWindow`), on an earlier day (so its delivery has been read),
+ * and did not bounce.
+ */
+export function migrateDecision(
+  subscription: SubscriptionLike,
+  now: Date,
+  options: MigrateOptions = {}
+): PriceChangeDecision {
+  const delivery = options.delivery ?? {};
+  const gate = renewalGate(subscription, delivery, options.noticeDays ?? PRICE_NOTICE_DAYS);
+  if ('action' in gate) return gate;
+  const { target, renewal, effective } = gate;
+  if (isoDate(now) < effective) {
+    return { action: 'skip', reason: `notice period ends ${effective}`, target };
+  }
+  const reminder = recordedReminder(subscription);
+  if (!reminder?.renewalDate) {
+    return { action: 'skip', reason: `no follow-up sent for the ${renewal} renewal`, target };
+  }
+  if (reminder.renewalDate !== renewal) {
+    return {
+      action: 'skip',
+      reason: `follow-up named ${reminder.renewalDate} but the renewal is now ${renewal}; no follow-up sent for ${renewal}`,
+      target,
+    };
+  }
+  if (!reminder.resendId || reminder.resendId === REMINDER_PENDING_ID) {
+    return { action: 'needs-owner', reason: `follow-up for ${renewal} not confirmed as sent (no message id recorded)`, target };
+  }
+  const window = reminderWindow(renewal);
+  if (!reminder.sentAt || !isInReminderWindow(reminder.sentAt, renewal)) {
+    return {
+      action: 'needs-owner',
+      reason: `follow-up for ${renewal} sent on ${reminder.sentAt ?? '?'}, outside ${window.opens}..${window.closes}`,
+      target,
+    };
+  }
+  if (delivery.reminder === 'bounced') {
+    return { action: 'needs-owner', reason: `follow-up for ${renewal} bounced`, target };
+  }
+  if (reminder.sentAt.slice(0, 10) >= billingDay(now)) {
+    // Moved seconds after sending, a bounce could not show yet. The window
+    // closes at least REMINDER_MIN_BUSINESS_DAYS before the renewal, so the
+    // next daily run, which reads the follow-up's delivery first, is in time.
+    return { action: 'skip', reason: `follow-up for ${renewal} sent today; moves on a later run, after its delivery is checked`, target };
+  }
+  return { action: 'migrate', reason: `to ${formatUsd(target.newAmountCents)} from the ${renewal} renewal`, target };
+}
+
+export type ReminderAction = 'remind' | 'sent' | 'wait' | 'too-late' | 'blocked' | 'needs-owner' | 'none';
+
+export interface ReminderDecision {
+  action: ReminderAction;
+  reason: string;
+  /** The renewal the follow-up is (or would be) for. */
+  renewalDate: string | null;
+}
+
+export interface ReminderOptions {
+  delivery?: PriceChangeDelivery;
+  /** Whether the provider details the email must carry are configured (lib/business-details.ts). */
+  businessConfigured: boolean;
+  noticeDays?: number;
+}
+
+/**
+ * Whether to send the follow-up for a subscription's next renewal today:
+ *
+ *   none        the common rules, or the renewal bills the old price anyway
+ *   sent        a follow-up for this renewal is already recorded
+ *   wait        the window for this renewal has not opened yet
+ *   remind      inside the window: send it
+ *   too-late    the window has closed: this renewal bills the old price, the
+ *               next one gets its own follow-up
+ *   blocked     inside the window, but the business details are not configured
+ *   needs-owner the first notice bounced or is too old for this renewal,
+ *               or no renewal date
+ *
+ * A follow-up for a renewal is sent at most once: any record naming the
+ * renewal (even one still `pending`) means `sent`.
+ */
+export function reminderDecision(subscription: SubscriptionLike, now: Date, options: ReminderOptions): ReminderDecision {
+  const gate = renewalGate(subscription, options.delivery ?? {}, options.noticeDays ?? PRICE_NOTICE_DAYS);
+  if ('action' in gate) {
+    return { action: gate.action === 'needs-owner' ? 'needs-owner' : 'none', reason: gate.reason, renewalDate: renewalDate(subscription) };
+  }
+  const { renewal } = gate;
+  const reminder = recordedReminder(subscription);
+  if (reminder?.renewalDate === renewal) {
+    return { action: 'sent', reason: `follow-up for ${renewal} sent on ${reminder.sentAt ?? '?'}`, renewalDate: renewal };
+  }
+  const today = billingDay(now);
+  const window = reminderWindow(renewal);
+  if (today < window.opens) {
+    return { action: 'wait', reason: `follow-up for ${renewal} goes out from ${window.opens}`, renewalDate: renewal };
+  }
+  if (today > window.closes) {
+    return {
+      action: 'too-late',
+      reason: `too late to follow up for ${renewal} (last day ${window.closes}); that renewal bills the old price`,
+      renewalDate: renewal,
+    };
+  }
+  if (!options.businessConfigured) {
+    return { action: 'blocked', reason: 'business details not configured', renewalDate: renewal };
+  }
+  return { action: 'remind', reason: `follow-up for ${renewal}`, renewalDate: renewal };
+}
+
+/** The date of a subscription's next renewal (the end of its current period) in the billing zone, or null. */
+export function renewalDate(subscription: SubscriptionLike): string | null {
+  const { end } = subscriptionPeriod(subscription);
+  return end === null ? null : billingDay(new Date(end * 1000));
+}
+
+const billingDayParts = new Intl.DateTimeFormat('en-CA', {
+  timeZone: BILLING_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+/** YYYY-MM-DD of a moment in BILLING_TIME_ZONE. */
+export function billingDay(date: Date): string {
+  const parts = Object.fromEntries(billingDayParts.formatToParts(date).map((part) => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function parseIsoDay(day: string): Date {
+  return new Date(`${day.slice(0, 10)}T00:00:00Z`);
+}
+
+/** `day` (YYYY-MM-DD) plus `days` calendar days. */
+export function addDays(day: string, days: number): string {
+  const date = parseIsoDay(day);
+  date.setUTCDate(date.getUTCDate() + days);
+  return isoDate(date);
+}
+
+export function isBusinessDay(day: string): boolean {
+  const weekday = parseIsoDay(day).getUTCDay();
+  return weekday !== 0 && weekday !== 6;
+}
+
+/** The number of business days d (Mon-Fri) with from <= d < to. */
+export function businessDaysBetween(from: string, to: string): number {
+  let count = 0;
+  for (let day = from.slice(0, 10); day < to; day = addDays(day, 1)) {
+    if (isBusinessDay(day)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * The days a follow-up for a renewal may go out: from `REMINDER_MAX_DAYS`
+ * calendar days before it to the last day that still leaves
+ * `REMINDER_MIN_BUSINESS_DAYS` business days before it (both inclusive).
+ * For a renewal on Friday 2027-01-15: 2026-12-16 to Thursday 2027-01-07.
+ */
+export function reminderWindow(renewal: string): { opens: string; closes: string } {
+  let closes = renewal.slice(0, 10);
+  let counted = 0;
+  while (counted < REMINDER_MIN_BUSINESS_DAYS) {
+    closes = addDays(closes, -1);
+    if (isBusinessDay(closes)) counted += 1;
+  }
+  return { opens: addDays(renewal, -REMINDER_MAX_DAYS), closes };
+}
+
+export function isInReminderWindow(sentAt: string, renewal: string): boolean {
+  const sent = sentAt.slice(0, 10);
+  const { opens, closes } = reminderWindow(renewal);
+  return sent >= opens && sent <= closes;
 }
 
 /** YYYY-MM-DD in UTC. */

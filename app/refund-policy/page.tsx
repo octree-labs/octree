@@ -1,7 +1,7 @@
 import { FileText, ArrowLeft } from 'lucide-react';
 import Link from 'next/link';
 
-import { MONEY_BACK_GUARANTEE_DAYS, SUPPORT_EMAIL } from '@/data/constants';
+import { MONEY_BACK_GUARANTEE_DAYS, PRICE_INCREASE_REFUND_DAYS, SUPPORT_EMAIL } from '@/data/constants';
 
 export default function RefundPolicyPage() {
     return (
@@ -32,8 +32,9 @@ export default function RefundPolicyPage() {
                     <div className="rounded-lg border border-gray-200 bg-white p-8 shadow-sm">
                         <div className="space-y-6">
                             <p className="text-neutral-700">
-                                Apart from the money-back guarantee below, all purchases made on
-                                our platform are final and non-refundable.
+                                Apart from the money-back guarantee and the refund after a price
+                                increase below, all purchases made on our platform are final and
+                                non-refundable.
                             </p>
 
                             <p className="text-neutral-600">
@@ -86,6 +87,18 @@ export default function RefundPolicyPage() {
                             </div>
                             <div className="pt-4">
                                 <h2 className="mb-3 text-xl font-semibold text-neutral-900">
+                                    Price increases
+                                </h2>
+                                <p className="text-neutral-600">
+                                    If we raise the price of a plan you already have, and you cancel
+                                    within {PRICE_INCREASE_REFUND_DAYS} days of the first charge at
+                                    the new price, we refund the unused part of that billing period.
+                                    Cancel in Settings, under Billing, or reply to any of our emails.
+                                </p>
+                            </div>
+
+                            <div className="pt-4">
+                                <h2 className="mb-3 text-xl font-semibold text-neutral-900">
                                     Exceptions
                                 </h2>
                                 <p className="mb-3 text-neutral-600">
@@ -112,8 +125,8 @@ export default function RefundPolicyPage() {
                                 <p className="text-neutral-600">
                                     You may cancel your subscription at any time. Upon cancellation,
                                     you will continue to have access to your plan until the end of
-                                    the current billing period. No partial or prorated refunds are
-                                    provided.
+                                    the current billing period. Apart from the refund after a price
+                                    increase above, no partial or prorated refunds are provided.
                                 </p>
                             </div>
 

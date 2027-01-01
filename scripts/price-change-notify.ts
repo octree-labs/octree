@@ -20,6 +20,20 @@
  *   npm run price-change:notify -- --preview you@x   # send one sample notice to an address, touch nothing
  *   npm run price-change:notify -- --apply           # send and record
  *
+ * `--remind` runs the follow-up step of the daily pass by hand instead
+ * (lib/subscription/price-migration-run.ts, the same step the cron
+ * app/api/cron/price-change-migrate runs before it moves anyone): for each
+ * notified subscription whose next renewal is in its window, the follow-up
+ * naming that renewal date. It never moves a subscription.
+ *
+ *   npm run price-change:notify -- --remind                      # dry run
+ *   npm run price-change:notify -- --remind --apply              # send the due follow-ups and stamp them
+ *   npm run price-change:notify -- --remind --preview you@x      # one sample follow-up to an address, touch nothing
+ *
+ * The follow-up needs BUSINESS_LEGAL_NAME and BUSINESS_POSTAL_ADDRESS
+ * (optional BUSINESS_PHONE); without them no follow-up is sent, except the
+ * preview, which shows placeholders.
+ *
  * Environment (from .env.local like the app): STRIPE_SECRET_KEY, RESEND_API_KEY,
  * NEXT_PUBLIC_APP_URL (billing link). Output masks email addresses and prints
  * only the last six characters of subscription ids.
@@ -29,6 +43,7 @@ import './load-env';
 import { parseArgs } from 'util';
 import Stripe from 'stripe';
 
+import { PLACEHOLDER_BUSINESS_DETAILS, getBusinessDetails } from '@/lib/business-details';
 import { priceChangeNoticeEmail, type LifecycleEmailContent } from '@/lib/email/lifecycle';
 import { getAppUrl } from '@/lib/email/unsubscribe';
 import { formatUsd } from '@/lib/regional-pricing';
@@ -41,6 +56,12 @@ import {
   priceChangeEffectiveDate,
   type PriceChangeAction,
 } from '@/lib/subscription/price-migration';
+import {
+  migrationSummary,
+  migrationTable,
+  reminderEmailFor,
+  runPriceMigration,
+} from '@/lib/subscription/price-migration-run';
 
 
 function requireEnv(name: string): string {
@@ -113,13 +134,46 @@ async function main() {
     options: {
       apply: { type: 'boolean', default: false },
       preview: { type: 'string' },
+      remind: { type: 'boolean', default: false },
     },
   });
   const apply = Boolean(values.apply);
+
+  if (values.remind && values.preview) {
+    // Touches nothing but the one address: no Stripe key needed.
+    const today = isoDate(new Date());
+    const email = reminderEmailFor({
+      currentCents: 999,
+      currency: 'usd',
+      newAmountCents: listAmountCents('monthly', 'standard'),
+      period: 'month',
+      renewalDate: isoDate(priceChangeEffectiveDate(new Date(), 14)),
+      noticeDate: isoDate(priceChangeEffectiveDate(new Date(), -16)),
+      business: getBusinessDetails() ?? PLACEHOLDER_BUSINESS_DETAILS,
+    });
+    await sendEmail(values.preview, email, '[preview] ');
+    console.log(`Preview follow-up sent to ${maskEmail(values.preview)} (${today}). Nothing in Stripe was touched.`);
+    if (!getBusinessDetails()) console.log('Business details are not configured: the preview shows placeholders, and the real follow-up will not be sent until they are.');
+    return;
+  }
+
   const stripeKey = requireEnv('STRIPE_SECRET_KEY');
   const stripe = new Stripe(stripeKey);
   const mode = stripeKey.includes('_live_') ? 'live' : 'test';
   const billingUrl = `${getAppUrl()}/settings`;
+
+  if (values.remind) {
+    const report = await runPriceMigration({ stripe, apply, steps: { remind: true, move: false } });
+    console.log(`${apply ? 'APPLY' : 'Dry run'}: price-change follow-ups (Stripe ${mode} mode, ${report.date})\n`);
+    console.log(migrationTable(report));
+    console.log(`\nSummary: ${migrationSummary(report)}`);
+    if (!apply) {
+      console.log('\nDry run: nothing sent or written. Re-run with --remind --apply to send the follow-ups marked `remind`.');
+      return;
+    }
+    if (report.remindersFailed) process.exit(1);
+    return;
+  }
 
   const today = new Date();
   const effective = priceChangeEffectiveDate(today);

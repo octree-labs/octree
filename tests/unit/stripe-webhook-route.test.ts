@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 /**
  * Route-level tests for app/api/webhooks/stripe/route.ts. Everything external
@@ -34,6 +34,9 @@ const mocks = vi.hoisted(() => {
   const preferenceMaybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
   const getUserById = vi.fn().mockResolvedValue({ data: { user: { email: 'Pro@Example.com' } }, error: null });
   const invoiceRetrieve = vi.fn();
+  // The refund alert after a price increase (lib/subscription/price-increase-refund-alert.ts).
+  const invoicesList = vi.fn().mockResolvedValue({ data: [] });
+  const subscriptionsUpdate = vi.fn().mockResolvedValue({});
   const subscriptionsList = vi.fn().mockResolvedValue({ data: [] });
   // The subscription an `invoice.paid` bills (trial conversion).
   const subscriptionsRetrieve = vi.fn();
@@ -89,6 +92,8 @@ const mocks = vi.hoisted(() => {
     preferenceMaybeSingle,
     getUserById,
     invoiceRetrieve,
+    invoicesList,
+    subscriptionsUpdate,
     subscriptionsList,
     subscriptionsRetrieve,
     listLineItems,
@@ -104,8 +109,8 @@ vi.mock('stripe', () => ({
   default: class StripeMock {
     webhooks = { constructEvent: mocks.constructEvent };
     checkout = { sessions: { listLineItems: mocks.listLineItems, list: mocks.sessionsList } };
-    invoices = { retrieve: mocks.invoiceRetrieve };
-    subscriptions = { list: mocks.subscriptionsList, retrieve: mocks.subscriptionsRetrieve };
+    invoices = { retrieve: mocks.invoiceRetrieve, list: mocks.invoicesList };
+    subscriptions = { list: mocks.subscriptionsList, retrieve: mocks.subscriptionsRetrieve, update: mocks.subscriptionsUpdate };
   },
 }));
 
@@ -1179,6 +1184,89 @@ describe('POST /api/webhooks/stripe', () => {
 
       expect(res.status).toBe(200);
       expect(mocks.captureServerEvent).toHaveBeenCalledWith('user-1', 'subscription_started', expect.objectContaining({ from_trial: true }));
+    });
+  });
+
+  describe('a subscription moved to a new price and cancelled within 14 days of the first charge at it', () => {
+    const at = (iso: string) => Date.parse(iso) / 1000;
+    const increasedInvoice = {
+      id: 'in_new',
+      status: 'paid',
+      billing_reason: 'subscription_cycle',
+      amount_paid: 2997,
+      currency: 'usd',
+      created: at('2027-01-15T09:00:00Z'),
+      status_transitions: { paid_at: at('2027-01-15T10:00:00Z') },
+      lines: { data: [{ period: { start: at('2027-01-15T10:00:00Z'), end: at('2027-02-15T10:00:00Z') } }] },
+    };
+    // Cancelled on 2027-01-20 from Stripe's billing portal: the app's cancel route never ran.
+    const cancelledInPortal = (overrides: Record<string, unknown> = {}) =>
+      subscriptionEvent('customer.subscription.updated', {
+        id: 'sub_1ABCDEFGHIJK9x8y7z',
+        cancel_at_period_end: true,
+        canceled_at: at('2027-01-20T12:00:00Z'),
+        current_period_start: at('2027-01-15T10:00:00Z'),
+        current_period_end: at('2027-02-15T10:00:00Z'),
+        metadata: { user_id: 'user-1', octree_price_migrated_at: '2027-01-07' },
+        ...overrides,
+      });
+
+    beforeEach(() => {
+      vi.stubEnv('OPS_ALERT_EMAIL', 'owner@example.com');
+      vi.stubEnv('RESEND_API_KEY', 're_test_placeholder');
+      mocks.invoicesList.mockResolvedValue({ data: [increasedInvoice] });
+      mocks.subscriptionsUpdate.mockResolvedValue({});
+      mocks.usageMaybeSingle.mockResolvedValue({
+        data: { is_pro: true, stripe_subscription_id: 'sub_1ABCDEFGHIJK9x8y7z', current_period_start: new Date(at('2027-01-15T10:00:00Z') * 1000).toISOString() },
+        error: null,
+      });
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('tells the owner the refund that is due, stamps the subscription, and still does its own work', async () => {
+      mocks.constructEvent.mockReturnValue(cancelledInPortal());
+
+      const res = await POST(makeRequest());
+
+      expect(res.status).toBe(200);
+      expect(mocks.invoicesList).toHaveBeenCalledWith({ subscription: 'sub_1ABCDEFGHIJK9x8y7z', status: 'paid', limit: 10 });
+      expect(mocks.resendSend).toHaveBeenCalledTimes(1);
+      const alert = mocks.resendSend.mock.calls[0][0];
+      expect(alert.to).toBe('owner@example.com');
+      // 25 whole days left of 31, of $29.97.
+      expect(alert.subject).toContain('$24.17');
+      expect(alert.subject).toContain('9x8y7z');
+      expect(`${alert.subject}${alert.html}`).not.toContain('sub_1ABCDEFGHIJK9x8y7z');
+      expect(mocks.subscriptionsUpdate).toHaveBeenCalledWith('sub_1ABCDEFGHIJK9x8y7z', { metadata: { octree_price_refund_alerted_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) } });
+      // The subscription row is still written.
+      expect(mocks.usageUpsert.mock.calls.length + mocks.usageUpdate.mock.calls.length).toBeGreaterThan(0);
+    });
+
+    it('says nothing on the update its own stamp causes', async () => {
+      mocks.constructEvent.mockReturnValue(
+        cancelledInPortal({ metadata: { user_id: 'user-1', octree_price_migrated_at: '2027-01-07', octree_price_refund_alerted_at: '2027-01-20' } })
+      );
+      expect((await POST(makeRequest())).status).toBe(200);
+      expect(mocks.invoicesList).not.toHaveBeenCalled();
+      expect(mocks.resendSend).not.toHaveBeenCalled();
+      expect(mocks.subscriptionsUpdate).not.toHaveBeenCalled();
+    });
+
+    it('a failing invoice lookup does not fail the webhook', async () => {
+      mocks.invoicesList.mockRejectedValue(new Error('stripe down'));
+      mocks.constructEvent.mockReturnValue(cancelledInPortal());
+      expect((await POST(makeRequest())).status).toBe(200);
+      expect(mocks.resendSend).not.toHaveBeenCalled();
+      expect(mocks.subscriptionsUpdate).not.toHaveBeenCalled();
+    });
+
+    it('does nothing for a subscription that was never moved, cancelling or not', async () => {
+      mocks.constructEvent.mockReturnValue(cancelledInPortal({ metadata: { user_id: 'user-1' } }));
+      expect((await POST(makeRequest())).status).toBe(200);
+      expect(mocks.invoicesList).not.toHaveBeenCalled();
+      expect(mocks.resendSend).not.toHaveBeenCalled();
     });
   });
 

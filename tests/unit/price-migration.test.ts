@@ -5,6 +5,9 @@ import {
   PRICE_MIGRATED_KEY,
   PRICE_CHANGE_ACK_KEY,
   PRICE_NOTICE_SENT_KEY,
+  PRICE_REMINDER_FOR_KEY,
+  PRICE_REMINDER_RESEND_ID_KEY,
+  PRICE_REMINDER_SENT_KEY,
   billingPeriodLabel,
   migrateDecision,
   noticeDecision,
@@ -63,8 +66,19 @@ describe('noticeDecision', () => {
   });
 });
 
+/** Unix seconds of a renewal at 10:00 UTC on `day`. */
+const at = (day: string) => Date.parse(`${day}T10:00:00Z`) / 1000;
+/** Notified on `date`, renewing on 2027-01-15, with an in-window follow-up for that renewal. */
+const reminded = (date = '2026-12-08', extra: Record<string, string> = {}) => ({
+  [PRICE_NOTICE_SENT_KEY]: date,
+  [PRICE_REMINDER_SENT_KEY]: '2027-01-02',
+  [PRICE_REMINDER_FOR_KEY]: '2027-01-15',
+  [PRICE_REMINDER_RESEND_ID_KEY]: 'em_reminder',
+  ...extra,
+});
+
 describe('migrateDecision', () => {
-  const notified = (date: string) => sub(legacyMonthly, { metadata: { [PRICE_NOTICE_SENT_KEY]: date } });
+  const notified = (date: string) => sub(legacyMonthly, { current_period_end: at('2027-01-15'), metadata: reminded(date) });
 
   it('moves only after the 30-day notice period', () => {
     expect(migrateDecision(notified('2026-12-08'), new Date('2027-01-06T12:00:00Z'))).toMatchObject({ action: 'skip', reason: 'notice period ends 2027-01-07' });
@@ -102,7 +116,8 @@ describe('migrateDecision', () => {
     expect(noticeDecision(trial)).toMatchObject({ action: 'notify' });
     const notifiedTrial = { ...trial, metadata: { [PRICE_NOTICE_SENT_KEY]: '2026-12-08' } };
     expect(migrateDecision(notifiedTrial, new Date('2027-02-01'))).toMatchObject({ action: 'skip', reason: 'status trialing' });
-    expect(migrateDecision({ ...notifiedTrial, status: 'active' }, new Date('2027-02-01'))).toMatchObject({ action: 'migrate' });
+    const paying = { ...notifiedTrial, status: 'active', current_period_end: at('2027-01-15'), metadata: reminded() };
+    expect(migrateDecision(paying, new Date('2027-01-07'))).toMatchObject({ action: 'migrate' });
   });
 
   it('never moves a subscription that was not notified', () => {
